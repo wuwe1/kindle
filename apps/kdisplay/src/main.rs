@@ -4,7 +4,7 @@
 //! 前提：Amazon 原生界面已停（`stop lab126_gui`，由 kdisplay.sh 负责）。
 //! 交互：翻页键或点屏幕左 1/3 / 右 2/3 翻页（哪个键是下一页可设，见 settings.rs）；阅读时点 header 的
 //! `‹ HOME` 或长按屏幕回首页，点 `ROTATE` 切换横竖屏（只转阅读，首页始终竖屏）；
-//! 首页上点文档打开，翻页键翻列表，点右边缘的 NEXT/PREV 标签对调翻页键；
+//! 首页上点文档打开，长按一行删除（先确认），翻页键翻列表，点右边缘的 NEXT/PREV 标签对调翻页键；
 //! 电源键休眠/唤醒（power.rs）；[`IDLE_SLEEP`] 没有操作自动休眠；任何界面按住 5 秒再松手，退出并恢复原生界面。
 //! 启动：`kdisplay <目录>`，目录里有 kdisplay.token，推送过的文档存在 `<目录>/docs/`。
 
@@ -137,6 +137,7 @@ fn run() -> io::Result<()> {
             light_button: eink::Rect::new(0, 0, 0, 0),
             keys: eink::Rect::new(0, 0, 0, 0),
             panel: false,
+            confirm: None,
             minute: 0,
             hour: 0,
         },
@@ -289,7 +290,8 @@ fn pages_from_tar(body: &[u8]) -> io::Result<(Pages, Pages)> {
 enum Action {
     Next,
     Prev,
-    Home,
+    /// 长按（[`LONG_PRESS`]）：阅读时回首页，首页上按在一行上是删除，别处是整屏全刷
+    Hold(u32, u32),
     Tap(u32, u32),
     /// 退出，交给原生界面
     Exit,
@@ -306,6 +308,8 @@ enum View {
         keys: eink::Rect,
         /// 前光调节面板是否打开
         panel: bool,
+        /// 长按某一行后等待确认删除：那份文档的 id、那一行、DELETE 按钮
+        confirm: Option<(String, eink::Rect, eink::Rect)>,
         minute: i64,
         hour: i64,
     },
@@ -316,8 +320,8 @@ enum View {
         rot: Rotation,
         /// 有横屏页面（2026-12-13 之后推送的才有），header 上才有 ROTATE
         land: bool,
-        /// `rot` 那套的各页
-        pages: Vec<Vec<u8>>,
+        /// `rot` 那套的各页文件，翻到哪页读哪页（见 Store::load）
+        pages: Vec<PathBuf>,
         page: usize,
         flips: u32,
         /// header 上的时间显示到哪一分钟
@@ -368,7 +372,7 @@ struct Ui {
     last_heartbeat: Option<Instant>,
     /// 上次有人操作的时刻，用于空闲自动休眠（单调时钟，挂起期间不计）
     last_active: Instant,
-    /// 首页列表当前页（从 0 起），从文档回首页时保持
+    /// 首页列表当前页（从 0 起）。打开文档时归零：它排到了最前
     list_page: usize,
     /// 缩略图后台线程
     thumbs: thumbs::Thumbs,
@@ -694,7 +698,7 @@ impl Ui {
             (_, Action::Exit) => Ok(()),
             // 导航屏（目录、页面网格）：翻页键和左右滑动翻屏，点一项跳页，点分段条到那一屏，
             // 点标签切换目录和网格，‹ BACK 回到正在读的页
-            (View::Doc { nav: Some(_), .. }, Action::Home) => self.go_home(true),
+            (View::Doc { nav: Some(_), .. }, Action::Hold(..)) => self.go_home(true),
             (View::Doc { nav: Some(n), .. }, Action::Next) => {
                 let n = *n;
                 self.open_nav(n.with_screen(n.screen() + 1))
@@ -712,7 +716,7 @@ impl Ui {
             }
             (View::Doc { .. }, Action::Next) => self.flip(1),
             (View::Doc { .. }, Action::Prev) => self.flip(-1),
-            (View::Doc { .. }, Action::Home) => self.go_home(true),
+            (View::Doc { .. }, Action::Hold(..)) => self.go_home(true),
             // header：HOME 回首页，ROTATE 切换横竖屏，点别处（标题、页码、进度条）打开导航屏；都不翻页
             (View::Doc { land, .. }, Action::Tap(x, y)) if y < header::TAP_ZONE => {
                 if header::HOME_BUTTON.contains(x, y) {
@@ -730,7 +734,39 @@ impl Ui {
             // 首页：翻页键翻列表，长按整屏全刷（清残影），点文档打开，点“前光”打开调节面板
             (View::Home { .. }, Action::Next) => self.flip_list(1),
             (View::Home { .. }, Action::Prev) => self.flip_list(-1),
-            (View::Home { .. }, Action::Home) => self.go_home(true),
+            // 长按一行：这一行换成删除确认；面板开着时行被挡住，长按只是整屏全刷
+            (
+                View::Home {
+                    rows, panel: false, ..
+                },
+                Action::Hold(x, y),
+            ) if rows.iter().any(|r| r.rect.contains(x, y)) => {
+                let row = rows
+                    .iter()
+                    .find(|r| r.rect.contains(x, y))
+                    .expect("上面判断过");
+                let (id, rect, title) = (row.id.clone(), row.rect, row.title.clone());
+                self.ask_delete(id, rect, &title)
+            }
+            (View::Home { .. }, Action::Hold(..)) => self.go_home(true),
+            // 等待确认删除时：点 DELETE 删，点别处取消
+            (
+                View::Home {
+                    confirm: Some((id, row, button)),
+                    ..
+                },
+                Action::Tap(x, y),
+            ) => {
+                let (id, row) = (id.clone(), *row);
+                if button.contains(x, y) {
+                    self.store.remove(&id)?;
+                    log!("在首页删除 {id}");
+                    self.go_home(false)
+                } else {
+                    self.draw_home();
+                    self.refresh(row, Waveform::Gc16, false)
+                }
+            }
             // 面板打开时：点面板里的格子调节，点面板外任何地方只关面板（不会顺带打开下面的文档）
             (
                 View::Home {
@@ -791,6 +827,23 @@ impl Ui {
         self.open_at(id, None)
     }
 
+    fn ask_delete(&mut self, id: String, row: eink::Rect, title: &str) -> io::Result<()> {
+        // 上一行还在等确认：先恢复它
+        if let View::Home {
+            confirm: Some((_, old, _)),
+            ..
+        } = self.view
+        {
+            self.draw_home();
+            self.refresh(old, Waveform::Gc16, false)?;
+        }
+        let button = home::draw_confirm(&mut self.fb, &self.fonts, row, title);
+        if let View::Home { confirm, .. } = &mut self.view {
+            *confirm = Some((id, row, button));
+        }
+        self.refresh(row, Waveform::Gc16, false)
+    }
+
     /// 打开文档，从第 `start` 页（None 时是上次读到的页）开始。按设定用横屏或竖屏，
     /// 文档没有横屏页面时用竖屏
     fn open_at(&mut self, id: &str, start: Option<usize>) -> io::Result<()> {
@@ -804,6 +857,11 @@ impl Ui {
         // 推送之前就存在的文档还没有缩略图
         self.thumbs.queue(id, rot);
         let page = start.unwrap_or(read).min(pages.len() - 1);
+        // 打开也算读过：列表按最近读的排序，回首页时它在最前
+        if let Err(e) = self.store.touch(id) {
+            log!("记录打开时刻失败：{e}");
+        }
+        self.list_page = 0;
         let toc = match rot {
             Rotation::Portrait => meta.outline,
             Rotation::Clockwise => meta.outline_land,
@@ -838,7 +896,10 @@ impl Ui {
             return Ok(());
         };
         let (id, rot, page) = (id.clone(), *rot, *page);
-        self.store.set_read(&id, rot, page)?;
+        // 打开后翻过页才记；没动过就留着原来的记录，来回切换不会漂
+        if self.store.read(&id, rot)? != page {
+            self.store.set_read(&id, rot, page)?;
+        }
         self.settings.landscape = rot == Rotation::Portrait;
         self.settings.save(&self.dir)?;
         log!(
@@ -1086,7 +1147,8 @@ impl Ui {
         else {
             unreachable!("只在文档视图调用")
         };
-        let img = decode_png_gray(&pages[*page])
+        let img = fs::read(&pages[*page])
+            .and_then(|png| decode_png_gray(&png))
             .map_err(|e| io::Error::other(format!("第 {} 页：{e}", page + 1)))?;
         self.fb.set_rotation(*rot);
         let bounds = self.fb.bounds();
@@ -1133,6 +1195,7 @@ impl Ui {
             light_button: hits.light,
             keys: hits.keys,
             panel: false,
+            confirm: None,
             minute,
             hour: minute / 60,
         };
@@ -1322,7 +1385,7 @@ fn touch_action(down: (u32, u32), up: (u32, u32), held: Duration) -> Option<Acti
         };
     }
     Some(if held >= LONG_PRESS {
-        Action::Home
+        Action::Hold(down.0, down.1)
     } else {
         Action::Tap(down.0, down.1)
     })
@@ -1377,7 +1440,7 @@ mod tests {
         );
         assert_eq!(
             touch_action((600, 800), (600, 800), ms(900)),
-            Some(Action::Home)
+            Some(Action::Hold(600, 800))
         );
         assert_eq!(
             touch_action((600, 800), (600, 800), ms(6000)),

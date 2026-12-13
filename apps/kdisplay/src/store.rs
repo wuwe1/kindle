@@ -3,10 +3,11 @@
 //! 页面网格的缩略图缓存 `thumbs/tNNN.png`（横屏的在 `land/thumbs/`）。
 //! 2026-12-13 之前的文档没有 meta.json，只有 `title.txt`。
 //!
-//! `page.txt` 是页码（从 0 起），横屏时后面跟 ` land`：记的是在哪种朝向下读到哪页，
-//! 用另一种朝向打开时由 [`map_page`] 换算。
-//! id 是推送时刻的 Unix 秒（补零到 10 位），按名字排序就是按时间排序。
-//! 不限份数；剩余空间少于 [`MIN_FREE`] 时从最旧的开始删（/mnt/us 共 27GB，一篇 200 页的论文约 20MB）。
+//! `page.txt` 是 `页码 朝向 时刻`，如 `12 land 1797172416`：在哪种朝向下读到哪页（从 0 起），
+//! 用另一种朝向打开时由 [`map_page`] 换算；时刻是上次打开或翻页的 Unix 秒，列表按它排序。
+//! 旧文件只有页码，或页码加 ` land`，照样能读。
+//! id 是推送时刻的 Unix 秒（补零到 10 位）。
+//! 不限份数；剩余空间少于 [`MIN_FREE`] 时从最久没读的开始删（/mnt/us 共 27GB，一篇 200 页的论文约 20MB）。
 
 use std::fs;
 use std::io;
@@ -26,6 +27,8 @@ pub struct Doc {
     pub time: i64,
     /// 上次读到的页（从 0 起，换算成竖屏的页码）
     pub read: usize,
+    /// 最近一次打开、翻页或推送的时刻（Unix 秒），列表按它排序
+    pub last: i64,
 }
 
 #[derive(Clone)]
@@ -81,9 +84,11 @@ impl Store {
 
         let mut replaced = Vec::new();
         if let Some(key) = &meta.key {
-            // list 是新的在前：同 key 有多份时接最新那份的进度
             let mut carried = None;
-            for old in self.list()? {
+            let mut olds = self.list()?;
+            // 同 key 有多份时接最新推送的那份
+            olds.sort_by(|a, b| b.id.cmp(&a.id));
+            for old in olds {
                 if old.id != id && old.meta.key.as_ref() == Some(key) {
                     carried.get_or_insert(carry_read(old.read, old.pages, pages.len()));
                     self.delete_dir(&old.id)?;
@@ -106,7 +111,7 @@ impl Store {
         Ok((id, replaced))
     }
 
-    /// 最新的在前。
+    /// 最近读过或推送的在前。
     pub fn list(&self) -> io::Result<Vec<Doc>> {
         let mut docs: Vec<Doc> = fs::read_dir(&self.root)?
             .flatten()
@@ -118,32 +123,34 @@ impl Store {
                 let dir = e.path();
                 let meta = read_meta(&dir);
                 let pages = page_files(&dir).ok()?.len();
+                let time = id.split('-').next()?.parse().ok()?;
+                let mark = read_mark(&dir);
                 Some(Doc {
-                    read: read_page(&dir, &meta, Rotation::Portrait),
+                    read: to_set(&dir, &meta, mark, Rotation::Portrait),
+                    last: mark.time.max(time),
                     meta,
                     pages,
-                    time: id.split('-').next()?.parse().ok()?,
+                    time,
                     id,
                 })
             })
             .collect();
-        docs.sort_by(|a, b| b.id.cmp(&a.id));
+        docs.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| b.id.cmp(&a.id)));
         Ok(docs)
     }
 
-    /// 元数据、`rot` 朝向的各页 PNG、上次读到的页（换算成这个朝向的页码）。
+    /// 元数据、`rot` 朝向的各页文件、上次读到的页（换算成这个朝向的页码）。
+    /// 只给文件路径，翻到哪页再读哪页：整篇读进内存时打开要 0.6–1.2 秒，且随页数增长
+    /// （SAM 2 竖屏 165 页、横屏 191 页，文档目录共 47 MB）。
     /// 文档没有横屏页面时 `rot` 为横屏会出错，先用 [`Store::has_land`] 判断
-    pub fn load(&self, id: &str, rot: Rotation) -> io::Result<(DocMeta, Vec<Vec<u8>>, usize)> {
+    pub fn load(&self, id: &str, rot: Rotation) -> io::Result<(DocMeta, Vec<PathBuf>, usize)> {
         let dir = self.dir(id)?;
-        let pages: Vec<Vec<u8>> = page_files(&set_dir(&dir, rot))?
-            .iter()
-            .map(fs::read)
-            .collect::<io::Result<_>>()?;
+        let pages = page_files(&set_dir(&dir, rot))?;
         if pages.is_empty() {
             return Err(io::Error::other(format!("文档 {id} 没有{}页面", name(rot))));
         }
         let meta = read_meta(&dir);
-        let read = read_page(&dir, &meta, rot).min(pages.len() - 1);
+        let read = to_set(&dir, &meta, read_mark(&dir), rot).min(pages.len() - 1);
         Ok((meta, pages, read))
     }
 
@@ -165,13 +172,33 @@ impl Store {
         Ok(page_files(&set_dir(&self.dir(id)?, rot))?.len())
     }
 
-    /// 记下在 `rot` 朝向下读到第 `page` 页
+    /// 记下此刻在 `rot` 朝向下读到第 `page` 页（翻页、跳页时）
     pub fn set_read(&self, id: &str, rot: Rotation, page: usize) -> io::Result<()> {
-        let text = match rot {
-            Rotation::Portrait => page.to_string(),
-            Rotation::Clockwise => format!("{page} land"),
+        write_mark(
+            &self.dir(id)?,
+            Mark {
+                page,
+                rot,
+                time: now(),
+            },
+        )
+    }
+
+    /// 只把读的时刻改成现在（打开文档时，列表按它排序）。页码和朝向不动：
+    /// 换算成另一种朝向再存回去会漂（竖屏第 26 页打开成横屏，存回来变成第 24 页，2026-12-13 实际出过）
+    pub fn touch(&self, id: &str) -> io::Result<()> {
+        let dir = self.dir(id)?;
+        let mark = Mark {
+            time: now(),
+            ..read_mark(&dir)
         };
-        fs::write(self.dir(id)?.join("page.txt"), text)
+        write_mark(&dir, mark)
+    }
+
+    /// 读到的页，换算成 `rot` 朝向的页码
+    pub fn read(&self, id: &str, rot: Rotation) -> io::Result<usize> {
+        let dir = self.dir(id)?;
+        Ok(to_set(&dir, &read_meta(&dir), read_mark(&dir), rot))
     }
 
     /// 页面网格用的缩略图缓存（第一次打开网格时生成），没有就是 None。
@@ -234,17 +261,47 @@ fn read_meta(dir: &Path) -> DocMeta {
     }
 }
 
-/// 读到哪页，换算成 `rot` 朝向的页码
-fn read_page(dir: &Path, meta: &DocMeta, rot: Rotation) -> usize {
-    let text = fs::read_to_string(dir.join("page.txt")).unwrap_or_default();
+/// `page.txt` 的内容：在哪种朝向下读到哪页，什么时候
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    page: usize,
+    rot: Rotation,
+    /// Unix 秒；旧格式没有，记为 0
+    time: i64,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn read_mark(dir: &Path) -> Mark {
+    parse_mark(&fs::read_to_string(dir.join("page.txt")).unwrap_or_default())
+}
+
+fn parse_mark(text: &str) -> Mark {
     let mut words = text.split_whitespace();
-    let Some(page) = words.next().and_then(|w| w.parse().ok()) else {
-        return 0;
-    };
-    let from = match words.next() {
+    let page = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    let rot = match words.next() {
         Some("land") => Rotation::Clockwise,
         _ => Rotation::Portrait,
     };
+    let time = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    Mark { page, rot, time }
+}
+
+fn write_mark(dir: &Path, m: Mark) -> io::Result<()> {
+    let set = match m.rot {
+        Rotation::Portrait => "portrait",
+        Rotation::Clockwise => "land",
+    };
+    fs::write(dir.join("page.txt"), format!("{} {set} {}", m.page, m.time))
+}
+
+/// 读到的页换算成 `rot` 朝向的页码
+fn to_set(dir: &Path, meta: &DocMeta, mark: Mark, rot: Rotation) -> usize {
+    let (page, from) = (mark.page, mark.rot);
     if from == rot {
         return page;
     }
@@ -385,14 +442,22 @@ mod tests {
         assert_eq!(
             docs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
             [b.as_str(), a.as_str()],
-            "新的在前"
+            "没读过的，新推送的在前"
         );
         assert_eq!((docs[1].pages, docs[1].read), (3, 0));
 
         store.set_read(&a, P, 2).unwrap();
         let (m, pages, read) = store.load(&a, P).unwrap();
         assert_eq!((m.title.as_str(), pages.len(), read), ("第一份", 3, 2));
-        assert_eq!(store.list().unwrap()[1].read, 2);
+        assert_eq!(fs::read(&pages[2]).unwrap(), b"3");
+        // 刚读过的排到最前（同一秒推送和读时按 id）
+        let doc = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == a)
+            .unwrap();
+        assert_eq!(doc.read, 2);
 
         // 记录的页超出范围（文档被替换过）时夹到最后一页
         store.set_read(&a, P, 99).unwrap();
@@ -481,10 +546,71 @@ mod tests {
         assert_eq!(store.list().unwrap()[0].read, 4);
         store.set_read(&id, P, 4).unwrap();
         assert_eq!(store.load(&id, L).unwrap().2, 8);
+        // 打开（touch）不改页码和朝向，来回换算不会漂
+        store.set_read(&id, P, 5).unwrap();
+        store.touch(&id).unwrap();
+        assert_eq!(read_mark(&dir.join("docs").join(&id)).page, 5);
+        assert_eq!(store.read(&id, L).unwrap(), 10);
+        assert_eq!(store.read(&id, P).unwrap(), 5);
         store.save_thumb(&id, L, 0, b"t").unwrap();
         assert_eq!(store.thumb(&id, L, 0).as_deref(), Some(&b"t"[..]));
         assert_eq!(store.thumb(&id, P, 0), None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn list_puts_recently_read_first() {
+        let (dir, store) = temp_store("recent");
+        let (a, _) = store.save(&meta("a", None), &[b"1".to_vec()], &[]).unwrap();
+        let (b, _) = store.save(&meta("b", None), &[b"1".to_vec()], &[]).unwrap();
+        let ids = || -> Vec<String> { store.list().unwrap().into_iter().map(|d| d.id).collect() };
+        assert_eq!(
+            ids(),
+            [b.clone(), a.clone()],
+            "没读过的按推送时刻，新的在前"
+        );
+        let later = store.list().unwrap()[0].time + 60;
+        let mark = |page, time| Mark { page, rot: P, time };
+        write_mark(&dir.join("docs").join(&a), mark(0, later)).unwrap();
+        assert_eq!(ids(), [a.clone(), b.clone()], "刚读过的排到最前");
+        assert_eq!(store.list().unwrap()[0].last, later);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_txt_reads_old_and_new_formats() {
+        assert_eq!(
+            parse_mark("7"),
+            Mark {
+                page: 7,
+                rot: P,
+                time: 0
+            }
+        );
+        assert_eq!(
+            parse_mark("7 land\n"),
+            Mark {
+                page: 7,
+                rot: L,
+                time: 0
+            }
+        );
+        assert_eq!(
+            parse_mark("7 portrait 1797172416"),
+            Mark {
+                page: 7,
+                rot: P,
+                time: 1797172416
+            }
+        );
+        assert_eq!(
+            parse_mark(""),
+            Mark {
+                page: 0,
+                rot: P,
+                time: 0
+            }
+        );
     }
 
     #[test]

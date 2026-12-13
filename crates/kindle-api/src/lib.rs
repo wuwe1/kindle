@@ -61,7 +61,7 @@ pub enum Request {
 pub enum Remote {
     /// 设备状态：当前画面、电量、Wi‑Fi、剩余空间、前光
     Status,
-    /// 推送记录，新的在前
+    /// 推送记录，最近读过或推送的在前
     Ls,
     /// 在 Kindle 上打开一份推送，从上次读到的页继续
     Open {

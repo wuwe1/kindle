@@ -1,4 +1,5 @@
-//! 首页：时间、日期、电量、IP、前光入口（点开调节面板，见 light_panel.rs），推送过的文档列表（点一下打开，翻页键翻列表）。
+//! 首页：时间、日期、电量、IP、前光入口（点开调节面板，见 light_panel.rs），推送过的文档列表
+//! （最近读过或推送的在前；点一下打开，长按删除，翻页键翻列表）。
 
 use std::ffi::CStr;
 
@@ -85,6 +86,50 @@ pub struct Hits {
 pub struct Row {
     pub rect: Rect,
     pub id: String,
+    pub title: String,
+}
+
+/// 长按一行后，这一行换成删除确认：灰色的标题，右边 `CANCEL` 和带框的 `DELETE`。
+/// 返回 `DELETE` 的可点区域；点别处都算取消。调用方负责刷新 `row`
+pub fn draw_confirm(fb: &mut Framebuffer, fonts: &Fonts, row: Rect, title: &str) -> Rect {
+    fb.fill(row, WHITE);
+    let (bw, bh) = (200, 76);
+    let button = Rect::new(
+        row.left + row.width - bw,
+        row.top + (row.height - bh) / 2,
+        bw,
+        bh,
+    );
+    crate::nav::outline(fb, button, 3, BLACK);
+    let dw = fonts.label.measure(28.0, "DELETE");
+    fonts.label.draw(
+        fb,
+        button.left + (bw - dw) / 2,
+        button.top + (bh - 28) / 2 - 4,
+        28.0,
+        "DELETE",
+        BLACK,
+    );
+    let cw = fonts.label.measure(28.0, "CANCEL");
+    let cx = button.left - 48 - cw;
+    fonts
+        .label
+        .draw(fb, cx, button.top + (bh - 28) / 2 - 4, 28.0, "CANCEL", GRAY);
+    let title_x = row.left + 76;
+    let max_w = cx.saturating_sub(title_x + 40);
+    fonts.text.draw(
+        fb,
+        title_x,
+        row.top + 20,
+        42.0,
+        &fit(&fonts.text, 42.0, title, max_w),
+        GRAY,
+    );
+    fb.fill(
+        Rect::new(row.left, row.top + row.height - 1, row.width, 1),
+        LIGHT,
+    );
+    button
 }
 
 /// 列表共几页（至少 1 页）
@@ -176,6 +221,7 @@ pub fn draw(
         rows.push(Row {
             rect: Rect::new(MARGIN, y - 20, W, ROW_H),
             id: doc.id.clone(),
+            title: title.to_owned(),
         });
         y += ROW_H;
     }
