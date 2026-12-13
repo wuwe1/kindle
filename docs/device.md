@@ -39,7 +39,7 @@
 | event0 | `snvs-powerkey` | 电源键 |
 | event1 | `max77796-key` | PMIC 按键事件 |
 | event2 | `hall_sensor_disp` | 霍尔传感器（保护套开合） |
-| event3 | `gpio-keys` | 翻页键：`KEY_PAGEUP`(104) / `KEY_PAGEDOWN`(109)，已用 evdump 实测。哪个物理键对应哪个码会随握持方向变化：**竖握、按键在右侧时上键是 104、下键是 109**（2026-12-13 用 dmesg 的 `gpio_keys_gpio_report_event` 对照实际按的键实测）。2026-12-04 记的“上方的键是 109”是另一个握持方向下的结果，照它写的映射把 NEXT/PREV 标反了。横握（顺时针转 90 度、键在下边）时两个键各发哪个码还没实测：kdisplay 假定右边的键是 104（`LAND_NEXT_KEY`），日志里每次按键记一行“按键 104（Clockwise）”，横握按一次对照即可 |
+| event3 | `gpio-keys` | 翻页键：`KEY_PAGEUP`(104) / `KEY_PAGEDOWN`(109)，已用 evdump 实测。哪个物理键对应哪个码会随握持方向变化：**竖握、按键在右侧时上键是 104、下键是 109**（2026-12-13 用 dmesg 的 `gpio_keys_gpio_report_event` 对照实际按的键实测）。2026-12-04 记的“上方的键是 109”是另一个握持方向下的结果，照它写的映射把 NEXT/PREV 标反了。横握（顺时针转 90 度、键在下边）时右边的键是 104、左边的是 109（2026-12-13 实测，kdisplay 的按键日志对照实际按的键），kdisplay 用右边的键作下一页（`LAND_NEXT_KEY`） |
 | event4/5 | `max44009_als`、`max44009_als1` | 环境光传感器 ×2 |
 | event6/7 | `bma2x2`、`bma_interrupt` | 加速度计（屏幕旋转） |
 | event8 | `cyttsp5_mt` | 触摸屏（Cypress，多点触控） |

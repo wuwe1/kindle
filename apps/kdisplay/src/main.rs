@@ -59,8 +59,8 @@ const FULL_REFRESH_EVERY: u32 = 6;
 const TICK_MS: i32 = 200;
 /// 每隔这么久记一次电量、内存、Wi‑Fi 状态（单调时钟，挂起期间不计）
 const HEARTBEAT: Duration = Duration::from_secs(600);
-/// 横屏时哪个键是下一页。顺时针转 90 度后，竖握时的上键到了下边的右侧。
-/// 假定横握时内核不调换两个码（待实测：按键日志“按键 104（Clockwise）”对照实际按的键）
+/// 横屏时哪个键是下一页。顺时针转 90 度后，竖握时的上键到了下边的右侧，横握时它仍发 104
+/// （2026-12-13 实测：横握按右边的键，日志是“按键 104（Clockwise）→ Next”）
 const LAND_NEXT_KEY: PageKey = PageKey::Top;
 
 fn main() -> ExitCode {
