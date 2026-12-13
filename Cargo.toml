@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eink",
+    "crates/kindle-api",
+    "apps/hello",
+    "apps/evdump",
+    "apps/fbshot",
+    "apps/kdisplay",
+    "apps/kinput",
+    "apps/kindle",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+libc = "0.2"
+ab_glyph = "0.2"
+png = "0.17"
+tiny_http = "0.12"
+# 不要默认的 xattr 特性，设备上用不到
+tar = { version = "0.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+# 只连局域网里的 Kindle，明文 HTTP，不要 TLS
+ureq = { version = "3", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

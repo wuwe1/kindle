@@ -1,0 +1,13 @@
+[package]
+name = "kindle"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "把内容推到 Kindle 上看，并管理它（Mac 端）"
+
+[dependencies]
+kindle-api = { path = "../../crates/kindle-api", features = ["cli"] }
+clap.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+tar.workspace = true

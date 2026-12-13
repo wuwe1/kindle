@@ -1,0 +1,4 @@
+# 用 Rust 自带的 rust-lld 链接，musl 目标的 crt 和 libc 由 Rust 自带（self-contained），不需要 C 交叉工具链
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
