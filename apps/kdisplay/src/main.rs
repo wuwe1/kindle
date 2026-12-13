@@ -17,10 +17,12 @@ mod grid;
 mod header;
 mod home;
 mod light_panel;
+mod nav;
 mod power;
 mod settings;
 mod store;
 mod thumbs;
+mod toc;
 
 use std::fs;
 use std::io::{self, Read};
@@ -36,7 +38,9 @@ use eink::input::{
 };
 use eink::{Framebuffer, UpdateMode, Waveform, BLACK, WHITE};
 use fonts::Fonts;
-use kindle_api::{self as api, DocInfo, DocMeta, Light, PageKey, Remote, Request, Response};
+use kindle_api::{
+    self as api, DocInfo, DocMeta, Heading, Light, PageKey, Remote, Request, Response,
+};
 use settings::Settings;
 
 use store::Store;
@@ -107,6 +111,7 @@ fn run() -> io::Result<()> {
     touch.grab()?;
     touch.use_monotonic_clock()?;
     let touch_map = TouchMap::new(&touch, fb.width, fb.height)?;
+    let tracker = TouchTracker::new(&touch)?;
     let fonts = Fonts::load()?;
     let store = Store::open(&dir)?;
     let thumb_store = store.clone();
@@ -120,7 +125,7 @@ fn run() -> io::Result<()> {
         keys,
         touch,
         touch_map,
-        tracker: TouchTracker::default(),
+        tracker,
         fonts,
         store,
         view: View::Home {
@@ -139,6 +144,7 @@ fn run() -> io::Result<()> {
         last_active: Instant::now(),
         list_page: 0,
         thumbs: thumbs::Thumbs::start(thumb_store),
+        nav_tab: nav::Tab::Contents,
     };
     let (ptx, prx) = mpsc::channel();
     power::listen(ptx);
@@ -296,11 +302,35 @@ enum View {
         flips: u32,
         /// header 上的时间显示到哪一分钟
         minute: i64,
-        /// 页面网格打开着时，显示的是第几屏
-        grid: Option<usize>,
+        /// 目录（排版时生成，见 DocMeta::outline），没有就是空
+        toc: Vec<Heading>,
+        /// 导航屏（目录或页面网格）打开着时，是哪一个的第几屏
+        nav: Option<Nav>,
         /// 已生成的缩略图（下标是页号），网格用；同时缓存在磁盘上（Store::thumb）
         thumbs: Vec<Option<GrayImage>>,
     },
+}
+
+/// 阅读时点 header 打开的导航屏，带显示的是第几屏
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nav {
+    Contents(usize),
+    Pages(usize),
+}
+
+impl Nav {
+    fn screen(self) -> usize {
+        match self {
+            Nav::Contents(s) | Nav::Pages(s) => s,
+        }
+    }
+
+    fn with_screen(self, s: usize) -> Self {
+        match self {
+            Nav::Contents(_) => Nav::Contents(s),
+            Nav::Pages(_) => Nav::Pages(s),
+        }
+    }
 }
 
 struct Ui {
@@ -322,6 +352,8 @@ struct Ui {
     list_page: usize,
     /// 缩略图后台线程
     thumbs: thumbs::Thumbs,
+    /// 导航屏上次用的标签，下次打开还是它（不存盘）
+    nav_tab: nav::Tab,
 }
 
 impl Ui {
@@ -516,7 +548,7 @@ impl Ui {
             self.last_active = Instant::now();
             // 新推送排在列表最前
             self.list_page = 0;
-            self.show(Some(id.clone()), meta.title, pages, 0)?;
+            self.show(Some(id.clone()), meta, pages, 0)?;
         } else if let View::Home { .. } = self.view {
             self.go_home(false)?;
         }
@@ -605,7 +637,7 @@ impl Ui {
     fn redraw(&mut self) -> io::Result<()> {
         match self.view {
             View::Home { .. } => self.go_home(true),
-            View::Doc { grid: Some(s), .. } => self.open_grid(s),
+            View::Doc { nav: Some(n), .. } => self.open_nav(n),
             View::Doc { .. } => self.render_page(true),
         }
     }
@@ -623,35 +655,34 @@ impl Ui {
     fn act(&mut self, action: Action) -> io::Result<()> {
         match (&self.view, action) {
             (_, Action::Exit) => Ok(()),
-            // 页面网格：翻页键和左右滑动翻屏，点缩略图跳页，点分段条到那一屏，‹ BACK 回到正在读的页
-            (View::Doc { grid: Some(_), .. }, Action::Home) => self.go_home(true),
-            (View::Doc { grid: Some(s), .. }, Action::Next) => self.open_grid(s + 1),
-            (View::Doc { grid: Some(s), .. }, Action::Prev) => match s.checked_sub(1) {
-                Some(s) => self.open_grid(s),
+            // 导航屏（目录、页面网格）：翻页键和左右滑动翻屏，点一项跳页，点分段条到那一屏，
+            // 点标签切换目录和网格，‹ BACK 回到正在读的页
+            (View::Doc { nav: Some(_), .. }, Action::Home) => self.go_home(true),
+            (View::Doc { nav: Some(n), .. }, Action::Next) => {
+                let n = *n;
+                self.open_nav(n.with_screen(n.screen() + 1))
+            }
+            (View::Doc { nav: Some(n), .. }, Action::Prev) => match n.screen().checked_sub(1) {
+                Some(s) => {
+                    let n = n.with_screen(s);
+                    self.open_nav(n)
+                }
                 None => Ok(()),
             },
-            (
-                View::Doc {
-                    grid: Some(s),
-                    pages,
-                    ..
-                },
-                Action::Tap(x, y),
-            ) => match grid::hit(x, y, *s, pages.len()) {
-                Some(grid::Hit::Back) => self.close_grid(),
-                Some(grid::Hit::Page(p)) => self.jump(p),
-                Some(grid::Hit::Screen(i)) if i != *s => self.open_grid(i),
-                _ => Ok(()),
-            },
+            (View::Doc { nav: Some(n), .. }, Action::Tap(x, y)) => {
+                let n = *n;
+                self.nav_tap(n, x, y)
+            }
             (View::Doc { .. }, Action::Next) => self.flip(1),
             (View::Doc { .. }, Action::Prev) => self.flip(-1),
             (View::Doc { .. }, Action::Home) => self.go_home(true),
-            // header：HOME 回首页，点别处（标题、页码、进度条）打开页面网格；都不翻页
-            (View::Doc { page, .. }, Action::Tap(x, y)) if y < header::TAP_ZONE => {
+            // header：HOME 回首页，点别处（标题、页码、进度条）打开导航屏；都不翻页
+            (View::Doc { .. }, Action::Tap(x, y)) if y < header::TAP_ZONE => {
                 if header::HOME_BUTTON.contains(x, y) {
                     self.go_home(true)
                 } else {
-                    self.open_grid(grid::screen_of(*page))
+                    let tab = self.nav_tab;
+                    self.open_tab(tab)
                 }
             }
             (View::Doc { .. }, Action::Tap(x, _)) => {
@@ -724,32 +755,111 @@ impl Ui {
         }
         // 推送之前就存在的文档还没有缩略图
         self.thumbs.queue(id);
-        self.show(Some(id.to_owned()), meta.title, pages, read)
+        self.show(Some(id.to_owned()), meta, pages, read)
     }
 
     fn show(
         &mut self,
         id: Option<String>,
-        title: String,
+        meta: DocMeta,
         pages: Vec<Vec<u8>>,
         page: usize,
     ) -> io::Result<()> {
         log!(
-            "显示 {title:?}，共 {} 页，从第 {} 页开始",
+            "显示 {:?}，共 {} 页，目录 {} 项，从第 {} 页开始",
+            meta.title,
             pages.len(),
+            meta.outline.len(),
             page + 1
         );
         self.view = View::Doc {
             id,
-            title,
+            title: meta.title,
+            toc: meta.outline,
             thumbs: pages.iter().map(|_| None).collect(),
             pages,
             page,
             flips: 0,
             minute: clock::minute(),
-            grid: None,
+            nav: None,
         };
         self.render_page(true)
+    }
+
+    /// 打开导航屏的某个标签，停在正在读的位置：目录停在当前节那一屏，网格停在当前页那一屏。
+    /// 没有目录的文档只有网格
+    fn open_tab(&mut self, tab: nav::Tab) -> io::Result<()> {
+        let View::Doc { toc, page, .. } = &self.view else {
+            return Ok(());
+        };
+        let n = if tab == nav::Tab::Contents && !toc.is_empty() {
+            Nav::Contents(toc::screen_of(toc::current(toc, *page).unwrap_or(0)))
+        } else {
+            Nav::Pages(grid::screen_of(*page))
+        };
+        self.open_nav(n)
+    }
+
+    fn open_nav(&mut self, n: Nav) -> io::Result<()> {
+        match n {
+            Nav::Contents(s) => self.open_toc(s),
+            Nav::Pages(s) => self.open_grid(s),
+        }
+    }
+
+    fn open_toc(&mut self, screen: usize) -> io::Result<()> {
+        let View::Doc {
+            toc,
+            pages,
+            page,
+            nav,
+            ..
+        } = &mut self.view
+        else {
+            return Ok(());
+        };
+        if screen >= toc::screens(toc.len()) {
+            return Ok(()); // 已经是最后一屏
+        }
+        *nav = Some(Nav::Contents(screen));
+        toc::draw(&mut self.fb, &self.fonts, toc, screen, *page, pages.len());
+        self.refresh(self.fb.bounds(), Waveform::Gc16, true)
+    }
+
+    fn nav_tap(&mut self, n: Nav, x: u32, y: u32) -> io::Result<()> {
+        let View::Doc { toc, pages, .. } = &self.view else {
+            return Ok(());
+        };
+        let screens = match n {
+            Nav::Contents(_) => toc::screens(toc.len()),
+            Nav::Pages(_) => grid::screens(pages.len()),
+        };
+        match nav::hit(x, y, !toc.is_empty(), screens) {
+            Some(nav::Hit::Back) => return self.close_nav(),
+            Some(nav::Hit::Tab(tab)) => {
+                let same = matches!(
+                    (tab, n),
+                    (nav::Tab::Contents, Nav::Contents(_)) | (nav::Tab::Pages, Nav::Pages(_))
+                );
+                if same {
+                    return Ok(());
+                }
+                self.nav_tab = tab;
+                return self.open_tab(tab);
+            }
+            Some(nav::Hit::Screen(i)) if i != n.screen() => return self.open_nav(n.with_screen(i)),
+            Some(nav::Hit::Screen(_)) => return Ok(()),
+            None => {}
+        }
+        let target = match n {
+            Nav::Contents(s) => toc::hit(x, y, s, toc.len()).map(|i| toc[i].page),
+            Nav::Pages(s) => grid::hit(x, y, s, pages.len()),
+        };
+        match target {
+            // 目录里的页码来自排版，防一下越界（如同 key 替换后页数变了）
+            Some(p) => self.jump(p.min(pages.len().saturating_sub(1))),
+            None => Ok(()),
+        }
     }
 
     /// 打开（或翻到）页面网格的第 `screen` 屏：画出已有的缩略图，缺的让后台线程先做，
@@ -758,9 +868,10 @@ impl Ui {
         let View::Doc {
             id,
             title,
+            toc,
             pages,
             page,
-            grid,
+            nav,
             ..
         } = &mut self.view
         else {
@@ -769,8 +880,16 @@ impl Ui {
         if screen >= grid::screens(pages.len()) {
             return Ok(()); // 已经是最后一屏
         }
-        *grid = Some(screen);
-        grid::draw_frame(&mut self.fb, &self.fonts, title, screen, pages.len(), *page);
+        *nav = Some(Nav::Pages(screen));
+        grid::draw_frame(
+            &mut self.fb,
+            &self.fonts,
+            title,
+            toc,
+            screen,
+            pages.len(),
+            *page,
+        );
         let first = screen * grid::PER_SCREEN;
         let last = (first + grid::PER_SCREEN).min(pages.len());
         if let Some(id) = id {
@@ -786,7 +905,7 @@ impl Ui {
         let View::Doc {
             id: Some(id),
             pages,
-            grid: Some(screen),
+            nav: Some(Nav::Pages(screen)),
             thumbs,
             ..
         } = &mut self.view
@@ -822,26 +941,26 @@ impl Ui {
         Ok(())
     }
 
-    fn close_grid(&mut self) -> io::Result<()> {
-        if let View::Doc { grid, .. } = &mut self.view {
-            *grid = None;
+    fn close_nav(&mut self) -> io::Result<()> {
+        if let View::Doc { nav, .. } = &mut self.view {
+            *nav = None;
         }
         self.render_page(true)
     }
 
-    /// 从网格跳到第 `target` 页
+    /// 从导航屏跳到第 `target` 页
     fn jump(&mut self, target: usize) -> io::Result<()> {
         let View::Doc {
             id,
             page,
-            grid,
+            nav,
             flips,
             ..
         } = &mut self.view
         else {
             return Ok(());
         };
-        *grid = None;
+        *nav = None;
         *page = target;
         *flips = 0;
         if let Some(id) = id {
@@ -1005,12 +1124,12 @@ impl Ui {
             pages,
             page,
             minute,
-            grid,
+            nav,
             ..
         } = &mut self.view
         {
-            // 网格的 header 没有时间
-            if grid.is_some() {
+            // 导航屏的顶栏没有时间
+            if nav.is_some() {
                 return Ok(());
             }
             let now = clock::minute();

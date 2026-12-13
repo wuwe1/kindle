@@ -191,6 +191,19 @@ pub struct DocMeta {
     /// 同 key 的新推送替换旧的（如每天的天气只留一份）
     #[serde(default)]
     pub key: Option<String>,
+    /// 目录：排版时记下的标题和所在页。旧文档、图片没有
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<Heading>,
+}
+
+/// 目录里的一项。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    /// 1 是最高一级
+    pub level: u8,
+    pub title: String,
+    /// 从 0 起
+    pub page: usize,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

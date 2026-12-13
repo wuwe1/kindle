@@ -4,6 +4,11 @@
 #let page-width = int(sys.inputs.page-width) * 1pt * 72 / 300
 #let page-height = int(sys.inputs.page-height) * 1pt * 72 / 300
 
+// 标题的纯文本（目录用）：去掉粗体、代码等格式，公式丢掉
+#let plain(it) = if type(it) == str { it } else if it.has("text") { it.text } else if it.has("children") {
+  it.children.map(plain).sum(default: "")
+} else if it.has("body") { plain(it.body) } else if it.func() == [ ].func() { " " } else { "" }
+
 // 墨水屏只有 16 级灰度，太浅的灰会直接变白，所以背景灰不浅于 luma(235)。
 #let kindle(bare: false, doc) = {
   if bare {
@@ -49,6 +54,14 @@
     show quote.where(block: true): it => block(inset: (left: 8pt), stroke: (left: 1.5pt + luma(120)), it.body)
     set list(indent: 0.5em)
     set enum(indent: 0.5em)
+    // 目录：每个标题的级别、文字、所在页（从 0 起），kindle 命令排完后用 typst eval 读出来
+    // 随推送交给 Kindle。metadata 不占版面，不会多出页
+    // 标签要贴在 metadata 上（context 里面），贴在 context 外面查到的是 context 元素
+    context [#metadata(query(heading).map(h => (
+      level: h.level,
+      title: plain(h.body),
+      page: h.location().page() - 1,
+    ))) <kindle-outline>]
     doc
   }
 }

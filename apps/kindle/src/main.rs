@@ -105,6 +105,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 key: a
                     .key
                     .or_else(|| web::is_url(&a.src.source).then(|| a.src.source.clone())),
+                outline: doc.outline.clone(),
             };
             let tar = doc.tar()?;
             let resp = client::call(
@@ -132,6 +133,13 @@ fn run(cli: Cli) -> Result<(), String> {
             let doc = render::render(&src.source, src.title, render::Layout::Document)?;
             doc.copy_to(&out)?;
             println!("已渲染 {} 页到 {}", doc.pages.len(), out.display());
+            if !doc.outline.is_empty() {
+                println!("目录 {} 项：", doc.outline.len());
+                for h in &doc.outline {
+                    let indent = "  ".repeat(usize::from(h.level.saturating_sub(1)));
+                    println!("  {indent}{}  p{}", h.title, h.page + 1);
+                }
+            }
         }
         Cmd::Wallpaper { image, clear } => {
             let png = match (image, clear) {

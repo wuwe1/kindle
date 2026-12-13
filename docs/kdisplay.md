@@ -27,7 +27,9 @@
 - **从底层能力里筛选后开放**（2026-12-13 用 `lipc-probe -a` 盘点）。不开放的：`preventScreenSaver` 等由 kdisplay 管理的设置（外部改了会和休眠逻辑打架）、Wi‑Fi 和蓝牙配置、`executeDebugCommand`、系统时间（等于把整台设备交给网络上的调用者）。
 - **推送记录只存在 Kindle 上**，Mac 不另外记：两份迟早对不上。
 - **界面风格参照博朗和 Teenage Engineering 的仪器设计**（2026-12-13）：小号英文大写标签加大号数字、严格栅格、实心黑块只表示“当前状态”。TE 官网用的是 Univers 定制版，只用 Thin 和 Light 两档（从其 CSS 的 `@font-face` 看到），商业字体不能放进仓库，所以数字和字母用 IBM Plex（`assets/fonts/`，SIL OFL），汉字回退到系统华文黑体（`eink::text::Font::fallback`）。候选字体里 Inter 的数字默认不等宽（要 OpenType `tnum`，我们的渲染器不做 shaping），时钟换数字会跳，所以不用。
-- **页面网格**（2026-12-13，src/grid.rs）：阅读时点 header 中间（标题、页码、进度条）打开，一屏 4×4 张缩略图，当前页加粗黑框；左右滑动或按翻页键翻屏，点缩略图跳页，点底部分段条（一段一屏）直接到那一屏，‹ BACK 回到正在读的页。不用侧边栏：屏幕只有 1264 像素宽，竖排一列缩略图窄到看不出内容。缩略图在推送后、打开文档时由后台线程生成（nice 10），缓存在文档目录的 `thumbs/`；现场生成一屏要 3.5 秒，后台用双核约 0.13 秒一张。
+- **目录**（2026-12-13，src/toc.rs）：排版时生成，随推送存进 `DocMeta::outline`。Markdown、HTML、Typst 由模板在每个标题处记下所在页（`share/kindle.typ` 的 `<kindle-outline>`），排完用 `typst eval` 读出；compile 和 eval 必须用同样的 `--input`，否则分页不同、页码对不上。PDF 读自带的书签（`qpdf --json=2 --json-key=outlines`）。图片和旧文档没有目录。`kindle preview` 会打印目录，方便检查。
+- **导航屏**（src/nav.rs）：阅读时点 header 中间打开，顶栏两个标签 `CONTENTS`（目录）和 `PAGES`（页面网格），记住上次用的那个；没有目录的文档只有网格。目录一屏 20 行，子级缩进，正在读的那一节左边有黑条，点一行跳到那一页；网格里一节开始的那页，页码后跟节名。
+- **页面网格**（2026-12-13，src/grid.rs）：一屏 4×4 张缩略图，当前页加粗黑框；左右滑动或按翻页键翻屏，点缩略图跳页，点底部分段条（一段一屏）直接到那一屏，‹ BACK 回到正在读的页。不用侧边栏：屏幕只有 1264 像素宽，竖排一列缩略图窄到看不出内容。缩略图在推送后、打开文档时由后台线程生成（nice 10），缓存在文档目录的 `thumbs/`；现场生成一屏要 3.5 秒，后台用双核约 0.13 秒一张。
 - **滑动**：手指移动超过 120 像素（约 10 mm）算滑动，不论按了多久。往左滑是下一页，往右滑是上一页，阅读页、首页列表、网格都一样；竖着滑不做任何事。
 - **推网址**（2026-12-13，apps/kindle/src/web.rs）：curl 下载，按 Content-Type 分流。网页由 trafilatura 提取正文转 Markdown，PDF、图片走原流程；arXiv 摘要页换成论文 PDF。默认 key 是网址，再推同一个网址会替换。trafilatura 自带的下载不用：它的 SSRF 保护拒绝内网地址，而 fake-IP 模式的代理会把所有域名解析到 198.18.0.0/15。要登录、付费墙、靠 JavaScript 渲染的页面不支持，先在浏览器里存成 PDF。
 - **英文文档用 Source Sans 3 打头**（2026-12-13，share/kindle.typ）：Noto Sans CJK 的英文引号、撇号是全角，英文里会排成 `didn ’t`。按汉字和拉丁字母的比例判断文档语言（render.rs 的 `detect_lang`），英文文档字体换成 Source Sans 3 打头，字样不变（Noto Sans CJK 的英文字形就来自 Source Sans）。

@@ -30,6 +30,8 @@ pub struct Rendered {
     /// 文件的绝对路径、网址，或 `stdin`
     pub source: String,
     pub pages: Vec<PathBuf>,
+    /// 目录（标题和所在页）
+    pub outline: Vec<kindle_api::Heading>,
     /// 页面文件在这个临时目录里，Rendered 释放时一起删掉
     _work: WorkDir,
 }
@@ -198,29 +200,53 @@ pub fn render(source: &str, title: Option<String>, layout: Layout) -> Result<Ren
                 .into(),
         );
     }
-    run(Command::new("typst")
-        .args([
-            "compile",
-            "--root",
-            "/",
-            "--ignore-system-fonts",
-            "--ppi",
-            "300",
-        ])
-        .arg("--input")
-        .arg(format!("lang={lang}"))
-        .arg("--input")
-        .arg(format!("page-width={}", kindle_api::SCREEN_W))
-        .arg("--input")
-        .arg(format!(
+    // compile 和读目录的 eval 必须用同样的输入，否则分页不同、页码对不上
+    let inputs = [
+        format!("lang={lang}"),
+        format!("page-width={}", kindle_api::SCREEN_W),
+        format!(
             "page-height={}",
             match layout {
                 Layout::Document => kindle_api::PAGE_H,
                 Layout::Wallpaper => kindle_api::SCREEN_H,
             }
-        ))
+        ),
+    ];
+    let typst = |sub: &str| {
+        let mut cmd = Command::new("typst");
+        cmd.args([sub, "--root", "/", "--ignore-system-fonts"]);
+        for i in &inputs {
+            cmd.arg("--input").arg(i);
+        }
+        cmd
+    };
+    run(typst("compile")
+        .args(["--ppi", "300"])
         .arg(&main)
         .arg(pages_dir.join("p{0p}.png")))?;
+    // 目录读不出来不影响推送，只是没有目录
+    let outline = match (&layout, kind) {
+        (Layout::Wallpaper, _) | (_, Kind::Image) => Vec::new(),
+        (_, Kind::Pdf) => pdf_outline(&src).unwrap_or_else(|e| {
+            eprintln!("警告：读不出 PDF 的书签，没有目录：{e}");
+            Vec::new()
+        }),
+        _ => {
+            let out = typst("eval")
+                .arg("query(<kindle-outline>).first().value")
+                .arg("--in")
+                .arg(&main)
+                .output()
+                .map_err(|e| not_found("typst", e))?;
+            parse_typst_outline(&out.stdout).unwrap_or_else(|e| {
+                eprintln!(
+                    "警告：读不出目录：{e}{}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                Vec::new()
+            })
+        }
+    };
     let mut pages: Vec<PathBuf> = fs::read_dir(&pages_dir)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -246,6 +272,7 @@ pub fn render(source: &str, title: Option<String>, layout: Layout) -> Result<Ren
         title,
         source: source_desc,
         pages,
+        outline,
         _work: work,
     })
 }
@@ -279,6 +306,54 @@ fn pdf_pages(pdf: &Path) -> Result<usize, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         )
     })
+}
+
+fn parse_typst_outline(json: &[u8]) -> Result<Vec<kindle_api::Heading>, String> {
+    let raw: Vec<kindle_api::Heading> = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|h| {
+            // 公式在纯文本里被丢掉，会留下多余空格
+            let title = h.title.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!title.is_empty()).then_some(kindle_api::Heading { title, ..h })
+        })
+        .collect())
+}
+
+/// PDF 的书签（大纲）。指向命名目标、qpdf 算不出页码的书签跳过
+fn pdf_outline(pdf: &Path) -> Result<Vec<kindle_api::Heading>, String> {
+    let out = Command::new("qpdf")
+        .args(["--json=2", "--json-key=outlines"])
+        .arg(pdf)
+        .output()
+        .map_err(|e| not_found("qpdf", e))?;
+    parse_pdf_outline(&out.stdout)
+}
+
+fn parse_pdf_outline(json: &[u8]) -> Result<Vec<kindle_api::Heading>, String> {
+    use serde_json::Value;
+    fn walk(items: &[Value], level: u8, out: &mut Vec<kindle_api::Heading>) {
+        for it in items {
+            let title = it["title"].as_str().unwrap_or_default();
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let (Some(p), false) = (it["destpageposfrom1"].as_u64(), title.is_empty()) {
+                out.push(kindle_api::Heading {
+                    level,
+                    title,
+                    page: (p as usize).saturating_sub(1),
+                });
+            }
+            if let Some(kids) = it["kids"].as_array() {
+                walk(kids, level.saturating_add(1), out);
+            }
+        }
+    }
+    let doc: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    if let Some(items) = doc["outlines"].as_array() {
+        walk(items, 1, &mut out);
+    }
+    Ok(out)
 }
 
 fn run(cmd: &mut Command) -> Result<(), String> {
@@ -461,6 +536,32 @@ mod tests {
         );
         // 没有文字（如空文档）按中文，和原来一样
         assert_eq!(detect_lang(""), "zh");
+    }
+
+    #[test]
+    fn outlines_from_typst_and_pdf() {
+        let typ = br#"[{"level":1,"title":"Title  with bold","page":0},{"level":2,"title":"2. Method ","page":1},{"level":2,"title":" ","page":2}]"#;
+        let got = parse_typst_outline(typ).unwrap();
+        assert_eq!(got.len(), 2, "空标题跳过");
+        assert_eq!(
+            (got[0].title.as_str(), got[1].title.as_str(), got[1].page),
+            ("Title with bold", "2. Method", 1)
+        );
+
+        // qpdf --json=2 --json-key=outlines 的实际输出（节选）
+        let pdf = br#"{"version":2,"outlines":[{"destpageposfrom1":1,"title":"Title","kids":[
+            {"destpageposfrom1":2,"title":"2. Method","kids":[{"destpageposfrom1":3,"title":"2.1 Sub","kids":[]}]},
+            {"destpageposfrom1":null,"title":"Named dest","kids":[]}]}]}"#;
+        let got = parse_pdf_outline(pdf).unwrap();
+        let flat: Vec<(u8, &str, usize)> = got
+            .iter()
+            .map(|h| (h.level, h.title.as_str(), h.page))
+            .collect();
+        assert_eq!(
+            flat,
+            [(1, "Title", 0), (2, "2. Method", 1), (3, "2.1 Sub", 2)]
+        );
+        assert!(parse_pdf_outline(br#"{"version":2}"#).unwrap().is_empty());
     }
 
     #[test]

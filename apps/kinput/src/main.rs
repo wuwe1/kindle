@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use eink::input::{
     InputDevice, InputEvent, TouchMap, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_PRESSURE,
-    ABS_MT_TRACKING_ID, BTN_TOOL_FINGER, BTN_TOUCH, EV_ABS, EV_KEY, KEYS_DEVICE, KEY_PAGEDOWN,
-    KEY_PAGEUP, TOUCH_DEVICE,
+    ABS_MT_SLOT, ABS_MT_TRACKING_ID, BTN_TOOL_FINGER, BTN_TOUCH, EV_ABS, EV_KEY, KEYS_DEVICE,
+    KEY_PAGEDOWN, KEY_PAGEUP, TOUCH_DEVICE,
 };
 use eink::Framebuffer;
 
@@ -159,6 +159,9 @@ impl Touch {
             .split_first()
             .ok_or_else(|| io::Error::other("空路径"))?;
         let mut down = vec![
+            // 写进第 0 个触点，和真实的单指触摸一样：不指定的话，事件进的是内核“当前”的触点，
+            // 坐标存在别处，和真实触摸的重复过滤、kdisplay 启动时读的初始坐标都对不上（2026-12-13）
+            InputEvent::new(EV_ABS, ABS_MT_SLOT, 0),
             InputEvent::new(EV_KEY, BTN_TOUCH, 1),
             InputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 0),
         ];

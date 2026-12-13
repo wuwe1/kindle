@@ -30,6 +30,12 @@ pub const ABS_MT_PRESSURE: u16 = 0x3a;
 const EVENT_SIZE: usize = 16;
 /// EVIOCGABS(code) = _IOR('E', 0x40 + code, struct input_absinfo)，absinfo 是 6 个 i32
 const EVIOCGABS_BASE: u32 = 0x8018_4540;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+
+/// `EVIOCGMTSLOTS(len)` = `_IOC(_IOC_READ, 'E', 0x0a, len)`
+const fn eviocgmtslots(len: usize) -> u32 {
+    (2 << 30) | ((len as u32) << 16) | (0x45 << 8) | 0x0a
+}
 const EVIOCGRAB: u32 = 0x4004_4590; // _IOW('E', 0x90, int)
 /// _IOW('E', 0xa0, int)：选择事件时间戳用哪个时钟
 const EVIOCSCLOCKID: u32 = 0x4004_45a0;
@@ -168,7 +174,32 @@ impl InputDevice {
 
     /// 绝对坐标轴（如 `ABS_MT_POSITION_X`）的取值范围 (min, max)。
     pub fn abs_range(&self, code: u16) -> io::Result<(i32, i32)> {
-        // value, minimum, maximum, fuzz, flat, resolution
+        self.abs_info(code).map(|i| (i[1], i[2]))
+    }
+
+    /// 多点触控坐标轴（`ABS_MT_*`）在第 0 个触点上的当前值。内核按触点分别存这些值，
+    /// 也按它过滤重复上报；`EVIOCGABS` 读到的是 0（2026-12-13 实测），要用 `EVIOCGMTSLOTS`
+    pub fn mt_value(&self, code: u16) -> io::Result<i32> {
+        let slots = (self.abs_range(ABS_MT_SLOT)?.1.max(0) + 1) as usize;
+        // struct input_mt_request_layout { __u32 code; __s32 values[slots]; }
+        let mut buf = vec![0i32; 1 + slots];
+        buf[0] = i32::from(code);
+        // SAFETY: buf 的长度和传给内核的 len 一致
+        if unsafe {
+            libc::ioctl(
+                self.file.as_raw_fd(),
+                eviocgmtslots(buf.len() * 4) as _,
+                buf.as_mut_ptr(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf[1])
+    }
+
+    /// struct input_absinfo：value, minimum, maximum, fuzz, flat, resolution
+    fn abs_info(&self, code: u16) -> io::Result<[i32; 6]> {
         let mut info = [0i32; 6];
         // SAFETY: info 与 struct input_absinfo 布局一致（6 个 i32）
         if unsafe {
@@ -181,7 +212,7 @@ impl InputDevice {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok((info[1], info[2]))
+        Ok(info)
     }
 
     /// 注入事件：写进这个设备节点，内核把它们当作该设备产生的输入分发给所有读者。
@@ -233,7 +264,10 @@ pub struct Touch {
 ///
 /// 坐标要跨触摸保留：多点触控协议只在数值变化时上报，内核也会过滤与上次相同的值，
 /// 所以在同一个 x 上再按一次，这次按下根本没有 X 事件（实测，见 docs/device.md）。
-#[derive(Debug, Default)]
+/// 同理，初始值要从内核读（[`TouchTracker::new`]），不能从 0 开始：kdisplay 重启后第一次点在
+/// 和重启前最后一次相同的 x 上，会被当成 x = 0，点到了左上角的 HOME（2026-12-13 实测）。
+/// 所以没有 `Default`。
+#[derive(Debug)]
 pub struct TouchTracker {
     x: i32,
     y: i32,
@@ -242,6 +276,18 @@ pub struct TouchTracker {
 }
 
 impl TouchTracker {
+    /// 从内核读出触摸屏当前的坐标作为初始值。
+    pub fn new(touch: &InputDevice) -> io::Result<Self> {
+        Ok(Self::at(
+            touch.mt_value(ABS_MT_POSITION_X)?,
+            touch.mt_value(ABS_MT_POSITION_Y)?,
+        ))
+    }
+
+    fn at(x: i32, y: i32) -> Self {
+        Self { x, y, down: None }
+    }
+
     /// 喂一个事件；抬起的那一帧（SYN）返回这次触摸。
     pub fn feed(&mut self, ev: InputEvent) -> Option<Touch> {
         match (ev.kind, ev.code, ev.value) {
@@ -419,7 +465,7 @@ mod tests {
 
     #[test]
     fn repeated_tap_at_same_x_keeps_position() {
-        let mut t = TouchTracker::default();
+        let mut t = TouchTracker::at(0, 0);
         let now = Duration::from_secs(100);
         assert_eq!(
             tap(Some(100), &mut t, now, 90),
@@ -439,8 +485,16 @@ mod tests {
     }
 
     #[test]
+    fn first_tap_at_the_kernels_last_x_uses_it() {
+        // 重启前最后一次点在 x = 640，内核记着；这次又点在 640，没有 X 事件
+        let mut t = TouchTracker::at(640, 30);
+        let got = tap(None, &mut t, Duration::from_secs(100), 90);
+        assert_eq!(got.map(|t| t.x), Some(640));
+    }
+
+    #[test]
     fn cancel_drops_touch_in_progress() {
-        let mut t = TouchTracker::default();
+        let mut t = TouchTracker::at(0, 0);
         let now = Duration::from_secs(100);
         t.feed(at(InputEvent::new(EV_KEY, BTN_TOUCH, 1), now));
         t.feed(at(InputEvent::SYN, now));
@@ -456,7 +510,7 @@ mod tests {
 
     #[test]
     fn position_is_where_finger_went_down() {
-        let mut t = TouchTracker::default();
+        let mut t = TouchTracker::at(0, 0);
         let now = Duration::from_secs(100);
         for ev in [
             InputEvent::new(EV_KEY, BTN_TOUCH, 1),
@@ -486,6 +540,12 @@ mod tests {
         let (tx, ty) = m.to_touch(600, 800);
         let (x, y) = m.to_screen(tx, ty);
         assert!(x.abs_diff(600) <= 1 && y.abs_diff(800) <= 1, "{x},{y}");
+    }
+
+    #[test]
+    fn eviocgmtslots_matches_linux_header() {
+        // EVIOCGMTSLOTS(len) = _IOC(_IOC_READ, 'E', 0x0a, len)；len = 4 * (1 + 10 个触点)
+        assert_eq!(eviocgmtslots(44), 0x802c_450a);
     }
 
     #[test]
