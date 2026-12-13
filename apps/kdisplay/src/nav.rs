@@ -8,8 +8,10 @@
 //! ```
 //!
 //! 没有目录的文档（图片、没有书签的 PDF、旧文档）不显示标签，只有网格，标签的位置放标题。
+//!
+//! 横屏时屏幕变宽变矮，版面由 [`Frame`] 按当前朝向的屏幕尺寸算出。
 
-use eink::{Framebuffer, Rect, BLACK, WHITE};
+use eink::{Framebuffer, Rect, Rotation, BLACK, WHITE};
 use kindle_api::{HEADER_H, SCREEN_H, SCREEN_W};
 
 use crate::fonts::Fonts;
@@ -17,11 +19,10 @@ use crate::header::{HOME_BUTTON, TAP_ZONE};
 use crate::home::GRAY;
 
 pub const MARGIN: u32 = 80;
-pub const W: u32 = SCREEN_W - 2 * MARGIN;
-/// 目录和网格的内容区：从 TOP 到 CONTENT_BOTTOM
+/// 目录和网格的内容区从 TOP 开始，到 [`Frame::content_bottom`]
 pub const TOP: u32 = HEADER_H + 32;
-pub const BAR_Y: u32 = 1568;
-pub const CONTENT_BOTTOM: u32 = BAR_Y - 20;
+/// 分段条离屏幕底边的距离
+const BAR_FROM_BOTTOM: u32 = 112;
 const BAR_H: u32 = 20;
 const BAR_GAP: u32 = 6;
 /// 分段条的可点区域上下各多出这么多，好点中
@@ -35,8 +36,43 @@ const TABS: [(Tab, u32, Rect); 2] = [
     (Tab::Pages, 460, Rect::new(440, 0, 180, TAP_ZONE)),
 ];
 
-const _: () = assert!(BAR_Y + BAR_H + BAR_SLOP <= SCREEN_H);
+const _: () = assert!(BAR_H + BAR_SLOP <= BAR_FROM_BOTTOM);
 const _: () = assert!(!HOME_BUTTON.intersects(&TABS[0].2));
+
+/// 当前朝向下的屏幕尺寸，导航屏的版面由它算出
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Frame {
+    pub const fn of(rot: Rotation) -> Self {
+        match rot {
+            Rotation::Portrait => Self {
+                width: SCREEN_W,
+                height: SCREEN_H,
+            },
+            Rotation::Clockwise => Self {
+                width: SCREEN_H,
+                height: SCREEN_W,
+            },
+        }
+    }
+
+    /// 内容区宽度（左右各留 [`MARGIN`]）
+    pub const fn w(self) -> u32 {
+        self.width - 2 * MARGIN
+    }
+
+    pub const fn bar_y(self) -> u32 {
+        self.height - BAR_FROM_BOTTOM
+    }
+
+    pub const fn content_bottom(self) -> u32 {
+        self.bar_y() - 20
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -63,7 +99,7 @@ pub fn draw_header(
     fb.fill(fb.bounds(), WHITE);
     fonts.label.draw(fb, PAD, TEXT_TOP, PX, "‹ BACK", BLACK);
     let rw = fonts.label.measure(PX, right);
-    let rx = SCREEN_W - PAD - rw;
+    let rx = fb.width - PAD - rw;
     fonts.label.draw(fb, rx, TEXT_TOP, PX, right, BLACK);
     if tabs {
         for (tab, x, _) in TABS {
@@ -85,16 +121,16 @@ pub fn draw_header(
         // 黑体比 Plex Mono 的 ascent 小，下移 4 像素让基线对齐（同 header.rs）
         fonts.text.draw(fb, tx, TEXT_TOP + 4, PX, &title, GRAY);
     }
-    fb.fill(Rect::new(0, HEADER_H - 2, SCREEN_W, 2), GRAY);
+    fb.fill(Rect::new(0, HEADER_H - 2, fb.width, 2), GRAY);
 }
 
 /// 分段条，一段一屏，当前屏实心。只有一屏时不画
-pub fn draw_bar(fb: &mut Framebuffer, screen: usize, screens: usize) {
+pub fn draw_bar(fb: &mut Framebuffer, f: Frame, screen: usize, screens: usize) {
     if screens <= 1 {
         return;
     }
     for i in 0..screens {
-        let r = segment(i, screens);
+        let r = segment(f, i, screens);
         if i == screen {
             fb.fill(r, BLACK);
         } else {
@@ -104,7 +140,7 @@ pub fn draw_bar(fb: &mut Framebuffer, screen: usize, screens: usize) {
 }
 
 /// 点在顶栏或分段条上：返回点到了什么；点在内容区返回 None，由调用方判断
-pub fn hit(x: u32, y: u32, tabs: bool, screens: usize) -> Option<Hit> {
+pub fn hit(f: Frame, x: u32, y: u32, tabs: bool, screens: usize) -> Option<Hit> {
     if HOME_BUTTON.contains(x, y) {
         return Some(Hit::Back);
     }
@@ -113,19 +149,24 @@ pub fn hit(x: u32, y: u32, tabs: bool, screens: usize) -> Option<Hit> {
             return Some(Hit::Tab(*tab));
         }
     }
-    let bar = Rect::new(MARGIN, BAR_Y - BAR_SLOP, W, BAR_H + 2 * BAR_SLOP);
+    let bar = Rect::new(MARGIN, f.bar_y() - BAR_SLOP, f.w(), BAR_H + 2 * BAR_SLOP);
     if screens > 1 && bar.contains(x, y) {
         return Some(Hit::Screen(
-            ((x - MARGIN) as usize * screens / W as usize).min(screens - 1),
+            ((x - MARGIN) as usize * screens / f.w() as usize).min(screens - 1),
         ));
     }
     None
 }
 
-fn segment(i: usize, n: usize) -> Rect {
+fn segment(f: Frame, i: usize, n: usize) -> Rect {
     let n32 = n as u32;
-    let seg_w = (W - BAR_GAP * (n32 - 1)) / n32;
-    Rect::new(MARGIN + i as u32 * (seg_w + BAR_GAP), BAR_Y, seg_w, BAR_H)
+    let seg_w = (f.w() - BAR_GAP * (n32 - 1)) / n32;
+    Rect::new(
+        MARGIN + i as u32 * (seg_w + BAR_GAP),
+        f.bar_y(),
+        seg_w,
+        BAR_H,
+    )
 }
 
 pub fn outline(fb: &mut Framebuffer, r: Rect, t: u32, gray: u8) {
@@ -141,19 +182,29 @@ mod tests {
 
     #[test]
     fn header_and_bar_hits() {
-        assert_eq!(hit(60, 30, true, 11), Some(Hit::Back));
-        assert_eq!(hit(300, 30, true, 11), Some(Hit::Tab(Tab::Contents)));
-        assert_eq!(hit(500, 40, true, 11), Some(Hit::Tab(Tab::Pages)));
+        let f = Frame::of(Rotation::Portrait);
+        assert_eq!(f.bar_y(), 1568);
+        assert_eq!(hit(f, 60, 30, true, 11), Some(Hit::Back));
+        assert_eq!(hit(f, 300, 30, true, 11), Some(Hit::Tab(Tab::Contents)));
+        assert_eq!(hit(f, 500, 40, true, 11), Some(Hit::Tab(Tab::Pages)));
         // 没有标签时那里点了没反应
-        assert_eq!(hit(300, 30, false, 11), None);
-        assert_eq!(hit(MARGIN + 2, BAR_Y + 5, true, 11), Some(Hit::Screen(0)));
+        assert_eq!(hit(f, 300, 30, false, 11), None);
+        let (bar, w) = (f.bar_y(), f.w());
+        assert_eq!(hit(f, MARGIN + 2, bar + 5, true, 11), Some(Hit::Screen(0)));
         assert_eq!(
-            hit(MARGIN + W - 2, BAR_Y - 20, true, 11),
+            hit(f, MARGIN + w - 2, bar - 20, true, 11),
             Some(Hit::Screen(10))
         );
         // 只有一屏时没有分段条
-        assert_eq!(hit(MARGIN + W - 2, BAR_Y + 5, true, 1), None);
+        assert_eq!(hit(f, MARGIN + w - 2, bar + 5, true, 1), None);
         // 内容区交给调用方
-        assert_eq!(hit(600, 800, true, 11), None);
+        assert_eq!(hit(f, 600, 800, true, 11), None);
+        // 横屏：分段条更靠上、更宽
+        let l = Frame::of(Rotation::Clockwise);
+        assert_eq!(
+            hit(l, MARGIN + l.w() - 2, l.bar_y() + 5, true, 11),
+            Some(Hit::Screen(10))
+        );
+        assert_eq!(hit(l, 600, f.bar_y(), true, 11), None);
     }
 }

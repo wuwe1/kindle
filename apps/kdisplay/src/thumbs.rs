@@ -13,15 +13,16 @@ use std::thread;
 use std::time::Instant;
 
 use eink::image::{decode_png_gray, encode_png_gray, fit_down};
+use eink::Rotation;
 
-use crate::grid::{THUMB_H, THUMB_W};
+use crate::grid;
 use crate::store::Store;
 
 enum Job {
-    /// 排到队尾：这篇缺的全部生成
-    Doc(String),
+    /// 排到队尾：这篇这个朝向缺的全部生成
+    Doc(String, Rotation),
     /// 插到最前：网格正显示这几页
-    First(String, Range<usize>),
+    First(String, Rotation, Range<usize>),
 }
 
 pub struct Thumbs {
@@ -35,17 +36,18 @@ impl Thumbs {
         Self { tx }
     }
 
-    pub fn queue(&self, id: &str) {
-        let _ = self.tx.send(Job::Doc(id.to_owned()));
+    pub fn queue(&self, id: &str, rot: Rotation) {
+        let _ = self.tx.send(Job::Doc(id.to_owned(), rot));
     }
 
-    pub fn first(&self, id: &str, pages: Range<usize>) {
-        let _ = self.tx.send(Job::First(id.to_owned(), pages));
+    pub fn first(&self, id: &str, rot: Rotation, pages: Range<usize>) {
+        let _ = self.tx.send(Job::First(id.to_owned(), rot, pages));
     }
 }
 
 struct Task {
     id: String,
+    rot: Rotation,
     pages: VecDeque<usize>,
     made: usize,
     started: Instant,
@@ -69,19 +71,22 @@ fn worker(store: &Store, rx: &mpsc::Receiver<Job>) {
             None
         };
         for job in waited.into_iter().chain(rx.try_iter()) {
-            let task = |id: String, pages: VecDeque<usize>, whole| Task {
+            let task = |id: String, rot, pages: VecDeque<usize>, whole| Task {
                 id,
+                rot,
                 pages,
                 made: 0,
                 started: Instant::now(),
                 whole,
             };
             match job {
-                Job::Doc(id) => match store.page_count(&id) {
-                    Ok(n) => queue.push_back(task(id, (0..n).collect(), true)),
+                Job::Doc(id, rot) => match store.page_count(&id, rot) {
+                    Ok(n) => queue.push_back(task(id, rot, (0..n).collect(), true)),
                     Err(e) => log!("缩略图：{id} {e}"),
                 },
-                Job::First(id, pages) => queue.push_front(task(id, pages.collect(), false)),
+                Job::First(id, rot, pages) => {
+                    queue.push_front(task(id, rot, pages.collect(), false))
+                }
             }
         }
         let Some(task) = queue.front_mut() else {
@@ -90,19 +95,20 @@ fn worker(store: &Store, rx: &mpsc::Receiver<Job>) {
         let Some(p) = task.pages.pop_front() else {
             if task.whole && task.made > 0 {
                 log!(
-                    "后台生成 {} 的 {} 张缩略图，用时 {:?}",
+                    "后台生成 {} 的 {} 张{:?}缩略图，用时 {:?}",
                     task.id,
                     task.made,
+                    task.rot,
                     task.started.elapsed()
                 );
             }
             queue.pop_front();
             continue;
         };
-        if store.thumb(&task.id, p).is_some() {
+        if store.thumb(&task.id, task.rot, p).is_some() {
             continue;
         }
-        match make(store, &task.id, p) {
+        match make(store, &task.id, task.rot, p) {
             Ok(()) => task.made += 1,
             Err(e) => {
                 // 多半是文档在生成途中被删或被同 key 替换了：放弃这篇剩下的页
@@ -114,8 +120,9 @@ fn worker(store: &Store, rx: &mpsc::Receiver<Job>) {
     }
 }
 
-fn make(store: &Store, id: &str, page: usize) -> io::Result<()> {
-    let img = decode_png_gray(&store.page(id, page)?)?;
-    let thumb = fit_down(&img, THUMB_W, THUMB_H);
-    store.save_thumb(id, page, &encode_png_gray(&thumb)?)
+fn make(store: &Store, id: &str, rot: Rotation, page: usize) -> io::Result<()> {
+    let img = decode_png_gray(&store.page(id, rot, page)?)?;
+    let l = grid::layout(rot);
+    let thumb = fit_down(&img, l.thumb_w, l.thumb_h);
+    store.save_thumb(id, rot, page, &encode_png_gray(&thumb)?)
 }

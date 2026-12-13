@@ -32,27 +32,48 @@ pub struct Rendered {
     pub pages: Vec<PathBuf>,
     /// 目录（标题和所在页）
     pub outline: Vec<kindle_api::Heading>,
+    /// 横屏那套页面（文档才有，壁纸没有）
+    pub land: Option<Pages>,
     /// 页面文件在这个临时目录里，Rendered 释放时一起删掉
     _work: WorkDir,
 }
 
+pub struct Pages {
+    pub files: Vec<PathBuf>,
+    pub outline: Vec<kindle_api::Heading>,
+}
+
 impl Rendered {
-    /// 打成 tar 包（kdisplay 按文件名排序作为各页）
+    /// 竖屏页面在顶层、横屏的在 `land/` 下（kdisplay 按文件名排序作为各页）
+    fn sets(&self) -> Vec<(Option<&str>, &[PathBuf])> {
+        let mut sets = vec![(None, self.pages.as_slice())];
+        if let Some(land) = &self.land {
+            sets.push((Some(kindle_api::LAND_DIR), land.files.as_slice()));
+        }
+        sets
+    }
+
     pub fn tar(&self) -> Result<Vec<u8>, String> {
         let mut tar = tar::Builder::new(Vec::new());
-        for p in &self.pages {
-            let name = p.file_name().expect("页面文件有名字");
-            tar.append_path_with_name(p, name)
-                .map_err(|e| format!("打包 {}：{e}", p.display()))?;
+        for (dir, files) in self.sets() {
+            for p in files {
+                let file = Path::new(p.file_name().expect("页面文件有名字"));
+                let name = dir.map_or(file.to_path_buf(), |d| Path::new(d).join(file));
+                tar.append_path_with_name(p, name)
+                    .map_err(|e| format!("打包 {}：{e}", p.display()))?;
+            }
         }
         tar.into_inner().map_err(|e| format!("打包：{e}"))
     }
 
     pub fn copy_to(&self, dir: &Path) -> Result<(), String> {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for p in &self.pages {
-            let to = dir.join(p.file_name().expect("页面文件有名字"));
-            fs::copy(p, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        for (sub, files) in self.sets() {
+            let dir = sub.map_or(dir.to_path_buf(), |s| dir.join(s));
+            fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            for p in files {
+                let to = dir.join(p.file_name().expect("页面文件有名字"));
+                fs::copy(p, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+            }
         }
         Ok(())
     }
@@ -139,7 +160,8 @@ pub fn render(source: &str, title: Option<String>, layout: Layout) -> Result<Ren
         write(&work.path.join(name), text)?;
     }
     let srcdir = src.parent().expect("绝对路径有上级目录").to_path_buf();
-    let (body, bare) = match kind {
+    // 正文：竖屏横屏通常是同一份，只是页面尺寸不同；PDF 的横屏另有一份（按宽度放大，一页切成几屏）
+    let (body, land_body, bare) = match kind {
         Kind::Markdown => {
             let text = fs::read_to_string(&src).map_err(|e| format!("{}: {e}", src.display()))?;
             let (text, maths) = protect_inline_math(&text);
@@ -150,29 +172,30 @@ pub fn render(source: &str, title: Option<String>, layout: Layout) -> Result<Ren
                 &serde_json::to_string(&maths).expect("字符串数组"),
             )?;
             pandoc(&work, &md, "gfm", &srcdir)?;
-            (include(&work.path.join("content.typ")), false)
+            (include(&work.path.join("content.typ")), None, false)
         }
         Kind::Html => {
             write(&work.path.join("math.json"), "[]")?;
             pandoc(&work, &src, "html", &srcdir)?;
-            (include(&work.path.join("content.typ")), false)
+            (include(&work.path.join("content.typ")), None, false)
         }
-        Kind::Typst => (include(&src), false),
+        Kind::Typst => (include(&src), None, false),
         Kind::Pdf => {
             let n = pdf_pages(&src)?;
-            let body = format!(
+            let path = typst_str(&src);
+            let portrait = format!(
                 "#for i in range(1, {}) {{\n  if i > 1 {{ pagebreak() }}\n  \
-                 align(center + horizon, image({}, page: i, width: 100%, height: 100%, fit: \"contain\"))\n}}",
-                n + 1,
-                typst_str(&src)
+                 align(center + horizon, image({path}, page: i, width: 100%, height: 100%, fit: \"contain\"))\n}}",
+                n + 1
             );
-            (body, true)
+            (portrait, Some(pdf_land_body(n, &path)), true)
         }
         Kind::Image => (
             format!(
                 "#align(center + horizon, image({}, width: 100%, height: 100%, fit: \"contain\"))",
                 typst_str(&src)
             ),
+            None,
             true,
         ),
     };
@@ -183,98 +206,168 @@ pub fn render(source: &str, title: Option<String>, layout: Layout) -> Result<Ren
         )),
         Kind::Pdf | Kind::Image => "zh",
     };
-    let main = work.path.join("main.typ");
-    write(
-        &main,
-        &format!(
-            "#import {}: kindle\n#show: kindle.with(bare: {bare})\n{body}\n",
-            typst_str(&work.path.join("kindle.typ"))
-        ),
-    )?;
-
-    let pages_dir = work.path.join("pages");
-    fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
     if std::env::var_os("TYPST_FONT_PATHS").is_none() {
         return Err(
             "缺少 TYPST_FONT_PATHS（字体目录）。用 flake 装的 kindle（nix profile add / nix run）会自动设置"
                 .into(),
         );
     }
-    // compile 和读目录的 eval 必须用同样的输入，否则分页不同、页码对不上
-    let inputs = [
-        format!("lang={lang}"),
-        format!("page-width={}", kindle_api::SCREEN_W),
-        format!(
-            "page-height={}",
-            match layout {
-                Layout::Document => kindle_api::PAGE_H,
-                Layout::Wallpaper => kindle_api::SCREEN_H,
-            }
-        ),
-    ];
-    let typst = |sub: &str| {
-        let mut cmd = Command::new("typst");
-        cmd.args([sub, "--root", "/", "--ignore-system-fonts"]);
-        for i in &inputs {
-            cmd.arg("--input").arg(i);
-        }
-        cmd
+    let job = Compile {
+        work: &work,
+        kind: &kind,
+        src: &src,
+        bare,
+        lang,
     };
-    run(typst("compile")
-        .args(["--ppi", "300"])
-        .arg(&main)
-        .arg(pages_dir.join("p{0p}.png")))?;
-    // 目录读不出来不影响推送，只是没有目录
-    let outline = match (&layout, kind) {
-        (Layout::Wallpaper, _) | (_, Kind::Image) => Vec::new(),
-        (_, Kind::Pdf) => pdf_outline(&src).unwrap_or_else(|e| {
-            eprintln!("警告：读不出 PDF 的书签，没有目录：{e}");
-            Vec::new()
-        }),
-        _ => {
+    let portrait_h = match layout {
+        Layout::Document => kindle_api::PAGE_H,
+        Layout::Wallpaper => kindle_api::SCREEN_H,
+    };
+    let portrait = job.run("main", &body, kindle_api::SCREEN_W, portrait_h)?;
+    let land = match layout {
+        Layout::Wallpaper => None,
+        Layout::Document => Some(job.run(
+            "land",
+            land_body.as_deref().unwrap_or(&body),
+            kindle_api::LAND_W,
+            kindle_api::LAND_PAGE_H,
+        )?),
+    };
+    Ok(Rendered {
+        title,
+        source: source_desc,
+        pages: portrait.files,
+        outline: portrait.outline,
+        land,
+        _work: work,
+    })
+}
+
+/// 横屏的 PDF：每页按屏幕宽度放大，高出一屏就切成几屏，相邻两屏有重叠（最后一屏贴着页底）。
+/// 每页的第一屏记下它是 PDF 的第几页（`<kindle-pdf-page>`），用来换算书签的页码
+fn pdf_land_body(n: usize, path: &str) -> String {
+    format!(
+        r#"#for i in range(1, {end}) {{
+  context {{
+    let img = image({path}, page: i, width: page-width)
+    let h = measure(img).height
+    // 只高出 2% 以内的不再切一屏（多出来的通常是页边空白）
+    let n = calc.max(1, calc.ceil(h / page-height - 0.02))
+    let step = if n > 1 {{ (h - page-height) / (n - 1) }} else {{ 0pt }}
+    for k in range(n) {{
+      if not (i == 1 and k == 0) {{ pagebreak() }}
+      if k == 0 {{ [#metadata(i - 1) <kindle-pdf-page>] }}
+      block(width: page-width, height: page-height, clip: true, place(top, dy: -step * k, img))
+    }}
+  }}
+}}"#,
+        end = n + 1
+    )
+}
+
+/// 一份正文按某种页面尺寸排版
+struct Compile<'a> {
+    work: &'a WorkDir,
+    kind: &'a Kind,
+    src: &'a Path,
+    bare: bool,
+    lang: &'a str,
+}
+
+impl Compile<'_> {
+    /// 写 `<name>.typ`，渲染到 `<name>/`，转 4 位灰度，读出目录
+    fn run(&self, name: &str, body: &str, width: u32, height: u32) -> Result<Pages, String> {
+        let main = self.work.path.join(format!("{name}.typ"));
+        write(
+            &main,
+            &format!(
+                "#import {}: kindle, page-width, page-height\n#show: kindle.with(bare: {})\n{body}\n",
+                typst_str(&self.work.path.join("kindle.typ")),
+                self.bare
+            ),
+        )?;
+        let pages_dir = self.work.path.join(name);
+        fs::create_dir_all(&pages_dir).map_err(|e| e.to_string())?;
+        // compile 和读目录的 eval 必须用同样的输入，否则分页不同、页码对不上
+        let inputs = [
+            format!("lang={}", self.lang),
+            format!("page-width={width}"),
+            format!("page-height={height}"),
+        ];
+        let typst = |sub: &str| {
+            let mut cmd = Command::new("typst");
+            cmd.args([sub, "--root", "/", "--ignore-system-fonts"]);
+            for i in &inputs {
+                cmd.arg("--input").arg(i);
+            }
+            cmd
+        };
+        let eval = |expr: &str| -> Result<Vec<u8>, String> {
             let out = typst("eval")
-                .arg("query(<kindle-outline>).first().value")
+                .arg(expr)
                 .arg("--in")
                 .arg(&main)
                 .output()
                 .map_err(|e| not_found("typst", e))?;
-            parse_typst_outline(&out.stdout).unwrap_or_else(|e| {
-                eprintln!(
-                    "警告：读不出目录：{e}{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                Vec::new()
-            })
+            if out.status.success() {
+                Ok(out.stdout)
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            }
+        };
+        run(typst("compile")
+            .args(["--ppi", "300"])
+            .arg(&main)
+            .arg(pages_dir.join("p{0p}.png")))?;
+        // 目录读不出来不影响推送，只是没有目录
+        let outline = match self.kind {
+            Kind::Image => Ok(Vec::new()),
+            Kind::Pdf => pdf_outline(self.src).and_then(|o| {
+                if name != "land" {
+                    return Ok(o);
+                }
+                // 横屏一页 PDF 切成几屏：书签的页码换成那一页的第一屏
+                let firsts: Vec<usize> = serde_json::from_slice(&eval(
+                    "query(<kindle-pdf-page>).map(m => m.location().page() - 1)",
+                )?)
+                .map_err(|e| e.to_string())?;
+                Ok(o.into_iter()
+                    .map(|h| kindle_api::Heading {
+                        page: firsts.get(h.page).copied().unwrap_or(h.page),
+                        ..h
+                    })
+                    .collect())
+            }),
+            _ => eval("query(<kindle-outline>).first().value")
+                .and_then(|json| parse_typst_outline(&json)),
         }
-    };
-    let mut pages: Vec<PathBuf> = fs::read_dir(&pages_dir)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    pages.sort();
-    // 墨水屏只有 16 级灰，typst 输出的是 RGBA。转成 4 位灰度后体积约小一个数量级
-    // （实测一篇 188 页的论文原本超过 kdisplay 64 MB 的上传上限）
-    run(Command::new("magick")
-        .args([
-            "mogrify",
-            "-colorspace",
-            "Gray",
-            "-depth",
-            "4",
-            "-define",
-            "png:color-type=0",
-            "-define",
-            "png:bit-depth=4",
-        ])
-        .args(&pages))?;
-    Ok(Rendered {
-        title,
-        source: source_desc,
-        pages,
-        outline,
-        _work: work,
-    })
+        .unwrap_or_else(|e| {
+            eprintln!("警告：读不出目录，没有目录：{e}");
+            Vec::new()
+        });
+        let mut files: Vec<PathBuf> = fs::read_dir(&pages_dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        // 墨水屏只有 16 级灰，typst 输出的是 RGBA。转成 4 位灰度后体积约小一个数量级
+        // （实测一篇 188 页的论文原本超过 kdisplay 64 MB 的上传上限）
+        run(Command::new("magick")
+            .args([
+                "mogrify",
+                "-colorspace",
+                "Gray",
+                "-depth",
+                "4",
+                "-define",
+                "png:color-type=0",
+                "-define",
+                "png:bit-depth=4",
+            ])
+            .args(&files))?;
+        Ok(Pages { files, outline })
+    }
 }
 
 fn pandoc(work: &WorkDir, input: &Path, from: &str, srcdir: &Path) -> Result<(), String> {

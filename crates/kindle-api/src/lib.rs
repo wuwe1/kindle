@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// 改了线上格式（增删变体或字段、改含义）就加 1。两端版本不同时 kdisplay 拒绝请求，并说明该更新哪一边。
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const PORT: u16 = 8266;
 pub const PATH: &str = "/rpc";
 /// 请求体上限。一篇 184 页的论文转 4 位灰度后约 20 MB
@@ -24,6 +24,12 @@ pub const SCREEN_H: u32 = 1680;
 pub const HEADER_H: u32 = 64;
 /// 文档页面的高度：屏幕减去 header。Mac 端按它排版，Kindle 端把页面画在 header 下面
 pub const PAGE_H: u32 = SCREEN_H - HEADER_H;
+/// 横屏（顺时针转 90 度，翻页键在下边）阅读页的页面尺寸：屏幕横过来，减去顶部的 header。
+/// 推送时竖屏、横屏各排一套，横屏的放在 tar 包的 `land/` 下
+pub const LAND_W: u32 = SCREEN_H;
+pub const LAND_PAGE_H: u32 = SCREEN_W - HEADER_H;
+/// tar 包里横屏页面所在的目录
+pub const LAND_DIR: &str = "land";
 /// 亮度和色温的上限（powerd 的 flMaxIntensity；色温写入大于 24 会被截成 24，实测）
 pub const LIGHT_MAX: u8 = 24;
 
@@ -163,9 +169,11 @@ pub enum View {
     Doc {
         id: Option<String>,
         title: String,
-        /// 从 1 起
+        /// 从 1 起（横屏时是横屏的页码）
         page: usize,
         pages: usize,
+        #[serde(default)]
+        landscape: bool,
     },
 }
 
@@ -194,6 +202,9 @@ pub struct DocMeta {
     /// 目录：排版时记下的标题和所在页。旧文档、图片没有
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outline: Vec<Heading>,
+    /// 横屏那套页面的目录（页码不同）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_land: Vec<Heading>,
 }
 
 /// 目录里的一项。

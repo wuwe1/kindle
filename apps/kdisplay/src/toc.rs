@@ -14,19 +14,23 @@ use kindle_api::Heading;
 
 use crate::fonts::Fonts;
 use crate::home::GRAY;
-use crate::nav::{self, MARGIN, TOP, W};
+use crate::nav::{self, Frame, MARGIN, TOP};
 
 const ROW_H: u32 = 72;
-pub const ROWS: usize = ((nav::CONTENT_BOTTOM - TOP) / ROW_H) as usize;
 /// 每深一级缩进这么多，最多缩进两级（再深的和第三级对齐）
 const INDENT: u32 = 48;
 
-pub fn screens(entries: usize) -> usize {
-    entries.div_ceil(ROWS).max(1)
+/// 一屏几行：竖屏 20 行，横屏 14 行
+pub fn rows(f: Frame) -> usize {
+    ((f.content_bottom() - TOP) / ROW_H) as usize
 }
 
-pub fn screen_of(entry: usize) -> usize {
-    entry / ROWS
+pub fn screens(f: Frame, entries: usize) -> usize {
+    entries.div_ceil(rows(f)).max(1)
+}
+
+pub fn screen_of(f: Frame, entry: usize) -> usize {
+    entry / rows(f)
 }
 
 /// 正在读的那一节：开始页不晚于当前页的最后一个标题
@@ -34,21 +38,22 @@ pub fn current(toc: &[Heading], page: usize) -> Option<usize> {
     toc.iter().rposition(|h| h.page <= page)
 }
 
-fn row(slot: usize) -> Rect {
-    Rect::new(MARGIN, TOP + slot as u32 * ROW_H, W, ROW_H)
+fn row(f: Frame, slot: usize) -> Rect {
+    Rect::new(MARGIN, TOP + slot as u32 * ROW_H, f.w(), ROW_H)
 }
 
 /// 点到了第几项
-pub fn hit(x: u32, y: u32, screen: usize, entries: usize) -> Option<usize> {
-    (0..ROWS).find_map(|slot| {
-        let i = screen * ROWS + slot;
+pub fn hit(f: Frame, x: u32, y: u32, screen: usize, entries: usize) -> Option<usize> {
+    (0..rows(f)).find_map(|slot| {
+        let i = screen * rows(f) + slot;
         // 整行都算，左右也放宽到屏幕边
-        let r = row(slot);
-        let zone = Rect::new(0, r.top, nav::MARGIN * 2 + W, ROW_H);
+        let r = row(f, slot);
+        let zone = Rect::new(0, r.top, f.width, ROW_H);
         (i < entries && zone.contains(x, y)).then_some(i)
     })
 }
 
+/// 版面按屏幕当前的朝向（调用方先把 fb 转到文档的朝向）
 pub fn draw(
     fb: &mut Framebuffer,
     fonts: &Fonts,
@@ -57,20 +62,21 @@ pub fn draw(
     page: usize,
     pages: usize,
 ) {
+    let f = Frame::of(fb.rotation());
     let right = format!("PAGE {} / {}", page + 1, pages);
     nav::draw_header(fb, fonts, true, nav::Tab::Contents, "", &right);
     let top_level = toc.iter().map(|h| h.level).min().unwrap_or(1);
     let cur = current(toc, page);
-    let first = screen * ROWS;
+    let first = screen * rows(f);
     for (slot, h) in toc
         .iter()
         .enumerate()
         .skip(first)
-        .take(ROWS)
+        .take(rows(f))
         .map(|(i, h)| (i - first, h))
     {
         let i = first + slot;
-        let r = row(slot);
+        let r = row(f, slot);
         let depth = u32::from(h.level.saturating_sub(top_level)).min(2);
         // 顶级标题之间画一条细线，把各节分开
         if depth == 0 && slot > 0 {
@@ -104,7 +110,7 @@ pub fn draw(
             fb.fill(Rect::new(MARGIN - 32, r.top + 14, 8, ROW_H - 28), BLACK);
         }
     }
-    nav::draw_bar(fb, screen, screens(toc.len()));
+    nav::draw_bar(fb, f, screen, screens(f, toc.len()));
 }
 
 #[cfg(test)]
@@ -133,14 +139,21 @@ mod tests {
 
     #[test]
     fn rows_fit_and_taps_map_to_entries() {
-        assert_eq!(ROWS, 20);
-        assert!(row(ROWS - 1).top + ROW_H <= nav::CONTENT_BOTTOM);
-        assert_eq!(screens(30), 2);
-        assert_eq!(screen_of(25), 1);
+        let f = Frame::of(eink::Rotation::Portrait);
+        assert_eq!(rows(f), 20);
+        assert!(row(f, rows(f) - 1).top + ROW_H <= f.content_bottom());
+        assert_eq!(screens(f, 30), 2);
+        assert_eq!(screen_of(f, 25), 1);
         // 第 2 屏第 3 行 = 第 22 项；最后一屏只有 10 项，第 11 行点了没反应
-        let r = row(2);
-        assert_eq!(hit(600, r.top + 10, 1, 30), Some(22));
-        assert_eq!(hit(20, r.top + 10, 1, 30), Some(22), "行的左右空白也算");
-        assert_eq!(hit(600, row(10).top + 10, 1, 30), None);
+        let r = row(f, 2);
+        assert_eq!(hit(f, 600, r.top + 10, 1, 30), Some(22));
+        assert_eq!(hit(f, 20, r.top + 10, 1, 30), Some(22), "行的左右空白也算");
+        assert_eq!(hit(f, 600, row(f, 10).top + 10, 1, 30), None);
+        // 横屏一屏 14 行，30 项分 3 屏
+        let l = Frame::of(eink::Rotation::Clockwise);
+        assert_eq!(rows(l), 14);
+        assert!(row(l, rows(l) - 1).top + ROW_H <= l.content_bottom());
+        assert_eq!(screens(l, 30), 3);
+        assert_eq!(hit(l, 1600, row(l, 2).top + 10, 1, 30), Some(16));
     }
 }

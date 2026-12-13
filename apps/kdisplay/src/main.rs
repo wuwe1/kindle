@@ -3,7 +3,7 @@
 //!
 //! 前提：Amazon 原生界面已停（`stop lab126_gui`，由 kdisplay.sh 负责）。
 //! 交互：翻页键或点屏幕左 1/3 / 右 2/3 翻页（哪个键是下一页可设，见 settings.rs）；阅读时点 header 的
-//! `‹ HOME` 或长按屏幕回首页；
+//! `‹ HOME` 或长按屏幕回首页，点 `ROTATE` 切换横竖屏（只转阅读，首页始终竖屏）；
 //! 首页上点文档打开，翻页键翻列表，点右边缘的 NEXT/PREV 标签对调翻页键；
 //! 电源键休眠/唤醒（power.rs）；[`IDLE_SLEEP`] 没有操作自动休眠；任何界面按住 5 秒再松手，退出并恢复原生界面。
 //! 启动：`kdisplay <目录>`，目录里有 kdisplay.token，推送过的文档存在 `<目录>/docs/`。
@@ -36,7 +36,7 @@ use eink::input::{
     self, InputDevice, TouchMap, TouchTracker, EV_KEY, KEYS_DEVICE, KEY_PAGEDOWN, KEY_PAGEUP,
     TOUCH_DEVICE,
 };
-use eink::{Framebuffer, UpdateMode, Waveform, BLACK, WHITE};
+use eink::{Framebuffer, Rotation, UpdateMode, Waveform, BLACK, WHITE};
 use fonts::Fonts;
 use kindle_api::{
     self as api, DocInfo, DocMeta, Heading, Light, PageKey, Remote, Request, Response,
@@ -59,6 +59,9 @@ const FULL_REFRESH_EVERY: u32 = 6;
 const TICK_MS: i32 = 200;
 /// 每隔这么久记一次电量、内存、Wi‑Fi 状态（单调时钟，挂起期间不计）
 const HEARTBEAT: Duration = Duration::from_secs(600);
+/// 横屏时哪个键是下一页。顺时针转 90 度后，竖握时的上键到了下边的右侧。
+/// 假定横握时内核不调换两个码（待实测：按键日志“按键 104（Clockwise）”对照实际按的键）
+const LAND_NEXT_KEY: PageKey = PageKey::Top;
 
 fn main() -> ExitCode {
     match run() {
@@ -251,8 +254,12 @@ fn describe(request: &Request, payload: usize) -> String {
     s
 }
 
-fn pages_from_tar(body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
-    let mut pages = Vec::new();
+/// 一套页面的各页 PNG
+type Pages = Vec<Vec<u8>>;
+
+/// tar 包里的竖屏页面和横屏页面（`land/` 下，见 [`api::LAND_DIR`]），各按文件名排序
+fn pages_from_tar(body: &[u8]) -> io::Result<(Pages, Pages)> {
+    let (mut pages, mut land) = (Vec::new(), Vec::new());
     for entry in tar::Archive::new(body).entries()? {
         let mut entry = entry?;
         let name = entry.path()?.to_string_lossy().into_owned();
@@ -260,11 +267,20 @@ fn pages_from_tar(body: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         if base.ends_with(".png") && !base.starts_with("._") {
             let mut data = Vec::new();
             entry.read_to_end(&mut data)?;
-            pages.push((name, data));
+            let dir = name.trim_end_matches(base).trim_end_matches('/');
+            let set = if dir.rsplit('/').next() == Some(api::LAND_DIR) {
+                &mut land
+            } else {
+                &mut pages
+            };
+            set.push((name, data));
         }
     }
-    pages.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(pages.into_iter().map(|(_, d)| d).collect())
+    let sorted = |mut v: Vec<(String, Vec<u8>)>| -> Pages {
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v.into_iter().map(|(_, d)| d).collect()
+    };
+    Ok((sorted(pages), sorted(land)))
 }
 
 // ---------------------------------------------------------------- 界面
@@ -294,15 +310,19 @@ enum View {
         hour: i64,
     },
     Doc {
-        /// 已保存时的文档 id，用来记住读到哪页
-        id: Option<String>,
+        id: String,
         title: String,
+        /// 用的是哪套页面（竖屏或横屏），屏幕也转到这个朝向
+        rot: Rotation,
+        /// 有横屏页面（2026-12-13 之后推送的才有），header 上才有 ROTATE
+        land: bool,
+        /// `rot` 那套的各页
         pages: Vec<Vec<u8>>,
         page: usize,
         flips: u32,
         /// header 上的时间显示到哪一分钟
         minute: i64,
-        /// 目录（排版时生成，见 DocMeta::outline），没有就是空
+        /// `rot` 那套的目录（排版时生成，见 DocMeta::outline），没有就是空
         toc: Vec<Heading>,
         /// 导航屏（目录或页面网格）打开着时，是哪一个的第几屏
         nav: Option<Nav>,
@@ -402,6 +422,10 @@ impl Ui {
                 self.last_heartbeat = Some(Instant::now());
                 log!("心跳 {}", device::health());
             }
+            // 休眠画面上不画东西：插着电时 powerd 停在 screenSaver 不挂起，这个循环照常在转
+            if !matches!(self.power, power::State::Awake) {
+                continue;
+            }
             if let Err(e) = self.fill_grid() {
                 log!("填缩略图：{e}");
             }
@@ -475,7 +499,7 @@ impl Ui {
                     self.store.remove(&id)?;
                     log!("删除推送 {id}");
                     match &self.view {
-                        View::Doc { id: Some(cur), .. } if *cur == id => self.go_home(true)?,
+                        View::Doc { id: cur, .. } if *cur == id => self.go_home(true)?,
                         View::Home { .. } => self.go_home(false)?,
                         View::Doc { .. } => {}
                     }
@@ -517,19 +541,27 @@ impl Ui {
     }
 
     fn push(&mut self, meta: DocMeta, show: bool, tar: &[u8]) -> io::Result<Response> {
-        let pages =
+        let (pages, land) =
             pages_from_tar(tar).map_err(|e| io::Error::other(format!("tar 解析失败：{e}")))?;
         if pages.is_empty() {
             return Err(io::Error::other("tar 里没有 .png"));
         }
-        decode_png_gray(&pages[0])
-            .map_err(|e| io::Error::other(format!("第 1 页 PNG 无法解码：{e}")))?;
-        let (id, replaced) = self.store.save(&meta, &pages)?;
-        self.thumbs.queue(&id);
+        for (set, first) in [("", pages.first()), ("横屏", land.first())] {
+            if let Some(png) = first {
+                decode_png_gray(png)
+                    .map_err(|e| io::Error::other(format!("{set}第 1 页 PNG 无法解码：{e}")))?;
+            }
+        }
+        let (id, replaced) = self.store.save(&meta, &pages, &land)?;
+        self.thumbs.queue(&id, Rotation::Portrait);
+        if !land.is_empty() {
+            self.thumbs.queue(&id, Rotation::Clockwise);
+        }
         log!(
-            "保存推送 {id} {:?}，{} 页{}",
+            "保存推送 {id} {:?}，{} 页，横屏 {} 页{}",
             meta.title,
             pages.len(),
+            land.len(),
             if replaced.is_empty() {
                 String::new()
             } else {
@@ -539,7 +571,7 @@ impl Ui {
         // 正在看的那份被替换了：换成新版，停在按比例接上的那一页（store.save 已换算好）
         let reading_replaced = matches!(
             &self.view,
-            View::Doc { id: Some(cur), .. } if replaced.contains(cur)
+            View::Doc { id: cur, .. } if replaced.contains(cur)
         );
         if reading_replaced && !show {
             return self.open(&id).map(|()| Response::Pushed { id, replaced });
@@ -548,7 +580,7 @@ impl Ui {
             self.last_active = Instant::now();
             // 新推送排在列表最前
             self.list_page = 0;
-            self.show(Some(id.clone()), meta, pages, 0)?;
+            self.open_at(&id, Some(0))?;
         } else if let View::Home { .. } = self.view {
             self.go_home(false)?;
         }
@@ -568,12 +600,14 @@ impl Ui {
                     title,
                     pages,
                     page,
+                    rot,
                     ..
                 } => api::View::Doc {
-                    id: id.clone(),
+                    id: Some(id.clone()),
                     title: title.clone(),
                     page: page + 1,
                     pages: pages.len(),
+                    landscape: *rot == Rotation::Clockwise,
                 },
             },
             battery: power.battery,
@@ -611,6 +645,8 @@ impl Ui {
     }
 
     fn draw_sleep_screen(&mut self) -> io::Result<()> {
+        // 壁纸和休眠画面是竖屏的；醒来后 redraw 会转回文档的朝向
+        self.fb.set_rotation(Rotation::Portrait);
         let wallpaper = fs::read(self.dir.join("wallpaper.png"))
             .ok()
             .and_then(|png| match decode_png_gray(&png) {
@@ -643,6 +679,7 @@ impl Ui {
     }
 
     fn draw_message(&mut self, text: &str) -> io::Result<()> {
+        self.fb.set_rotation(Rotation::Portrait);
         let bounds = self.fb.bounds();
         self.fb.fill(bounds, WHITE);
         let y = self.fb.height / 2 - 40;
@@ -676,10 +713,12 @@ impl Ui {
             (View::Doc { .. }, Action::Next) => self.flip(1),
             (View::Doc { .. }, Action::Prev) => self.flip(-1),
             (View::Doc { .. }, Action::Home) => self.go_home(true),
-            // header：HOME 回首页，点别处（标题、页码、进度条）打开导航屏；都不翻页
-            (View::Doc { .. }, Action::Tap(x, y)) if y < header::TAP_ZONE => {
+            // header：HOME 回首页，ROTATE 切换横竖屏，点别处（标题、页码、进度条）打开导航屏；都不翻页
+            (View::Doc { land, .. }, Action::Tap(x, y)) if y < header::TAP_ZONE => {
                 if header::HOME_BUTTON.contains(x, y) {
                     self.go_home(true)
+                } else if *land && header::rotate_button(self.fb.width).contains(x, y) {
+                    self.rotate()
                 } else {
                     let tab = self.nav_tab;
                     self.open_tab(tab)
@@ -749,33 +788,40 @@ impl Ui {
     }
 
     fn open(&mut self, id: &str) -> io::Result<()> {
-        let (meta, pages, read) = self.store.load(id)?;
-        if pages.is_empty() {
-            return Err(io::Error::other(format!("文档 {id} 没有页面")));
-        }
-        // 推送之前就存在的文档还没有缩略图
-        self.thumbs.queue(id);
-        self.show(Some(id.to_owned()), meta, pages, read)
+        self.open_at(id, None)
     }
 
-    fn show(
-        &mut self,
-        id: Option<String>,
-        meta: DocMeta,
-        pages: Vec<Vec<u8>>,
-        page: usize,
-    ) -> io::Result<()> {
+    /// 打开文档，从第 `start` 页（None 时是上次读到的页）开始。按设定用横屏或竖屏，
+    /// 文档没有横屏页面时用竖屏
+    fn open_at(&mut self, id: &str, start: Option<usize>) -> io::Result<()> {
+        let land = self.store.has_land(id);
+        let rot = if self.settings.landscape && land {
+            Rotation::Clockwise
+        } else {
+            Rotation::Portrait
+        };
+        let (meta, pages, read) = self.store.load(id, rot)?;
+        // 推送之前就存在的文档还没有缩略图
+        self.thumbs.queue(id, rot);
+        let page = start.unwrap_or(read).min(pages.len() - 1);
+        let toc = match rot {
+            Rotation::Portrait => meta.outline,
+            Rotation::Clockwise => meta.outline_land,
+        };
         log!(
-            "显示 {:?}，共 {} 页，目录 {} 项，从第 {} 页开始",
+            "显示 {:?}，{:?}，共 {} 页，目录 {} 项，从第 {} 页开始",
             meta.title,
+            rot,
             pages.len(),
-            meta.outline.len(),
+            toc.len(),
             page + 1
         );
         self.view = View::Doc {
-            id,
+            id: id.to_owned(),
             title: meta.title,
-            toc: meta.outline,
+            rot,
+            land,
+            toc,
             thumbs: pages.iter().map(|_| None).collect(),
             pages,
             page,
@@ -786,16 +832,37 @@ impl Ui {
         self.render_page(true)
     }
 
+    /// 切换横竖屏：记住设定，换成另一套页面，停在换算过来的同一处（见 store::map_page）
+    fn rotate(&mut self) -> io::Result<()> {
+        let View::Doc { id, rot, page, .. } = &self.view else {
+            return Ok(());
+        };
+        let (id, rot, page) = (id.clone(), *rot, *page);
+        self.store.set_read(&id, rot, page)?;
+        self.settings.landscape = rot == Rotation::Portrait;
+        self.settings.save(&self.dir)?;
+        log!(
+            "阅读改为{}",
+            if self.settings.landscape {
+                "横屏"
+            } else {
+                "竖屏"
+            }
+        );
+        self.open(&id)
+    }
+
     /// 打开导航屏的某个标签，停在正在读的位置：目录停在当前节那一屏，网格停在当前页那一屏。
     /// 没有目录的文档只有网格
     fn open_tab(&mut self, tab: nav::Tab) -> io::Result<()> {
-        let View::Doc { toc, page, .. } = &self.view else {
+        let View::Doc { toc, page, rot, .. } = &self.view else {
             return Ok(());
         };
         let n = if tab == nav::Tab::Contents && !toc.is_empty() {
-            Nav::Contents(toc::screen_of(toc::current(toc, *page).unwrap_or(0)))
+            let f = nav::Frame::of(*rot);
+            Nav::Contents(toc::screen_of(f, toc::current(toc, *page).unwrap_or(0)))
         } else {
-            Nav::Pages(grid::screen_of(*page))
+            Nav::Pages(grid::layout(*rot).screen_of(*page))
         };
         self.open_nav(n)
     }
@@ -813,28 +880,35 @@ impl Ui {
             pages,
             page,
             nav,
+            rot,
             ..
         } = &mut self.view
         else {
             return Ok(());
         };
-        if screen >= toc::screens(toc.len()) {
+        let f = nav::Frame::of(*rot);
+        if screen >= toc::screens(f, toc.len()) {
             return Ok(()); // 已经是最后一屏
         }
         *nav = Some(Nav::Contents(screen));
+        self.fb.set_rotation(*rot);
         toc::draw(&mut self.fb, &self.fonts, toc, screen, *page, pages.len());
         self.refresh(self.fb.bounds(), Waveform::Gc16, true)
     }
 
     fn nav_tap(&mut self, n: Nav, x: u32, y: u32) -> io::Result<()> {
-        let View::Doc { toc, pages, .. } = &self.view else {
+        let View::Doc {
+            toc, pages, rot, ..
+        } = &self.view
+        else {
             return Ok(());
         };
+        let (f, l) = (nav::Frame::of(*rot), grid::layout(*rot));
         let screens = match n {
-            Nav::Contents(_) => toc::screens(toc.len()),
-            Nav::Pages(_) => grid::screens(pages.len()),
+            Nav::Contents(_) => toc::screens(f, toc.len()),
+            Nav::Pages(_) => l.screens(pages.len()),
         };
-        match nav::hit(x, y, !toc.is_empty(), screens) {
+        match nav::hit(f, x, y, !toc.is_empty(), screens) {
             Some(nav::Hit::Back) => return self.close_nav(),
             Some(nav::Hit::Tab(tab)) => {
                 let same = matches!(
@@ -852,8 +926,8 @@ impl Ui {
             None => {}
         }
         let target = match n {
-            Nav::Contents(s) => toc::hit(x, y, s, toc.len()).map(|i| toc[i].page),
-            Nav::Pages(s) => grid::hit(x, y, s, pages.len()),
+            Nav::Contents(s) => toc::hit(f, x, y, s, toc.len()).map(|i| toc[i].page),
+            Nav::Pages(s) => l.hit(x, y, s, pages.len()),
         };
         match target {
             // 目录里的页码来自排版，防一下越界（如同 key 替换后页数变了）
@@ -872,15 +946,18 @@ impl Ui {
             pages,
             page,
             nav,
+            rot,
             ..
         } = &mut self.view
         else {
             return Ok(());
         };
-        if screen >= grid::screens(pages.len()) {
+        let l = grid::layout(*rot);
+        if screen >= l.screens(pages.len()) {
             return Ok(()); // 已经是最后一屏
         }
         *nav = Some(Nav::Pages(screen));
+        self.fb.set_rotation(*rot);
         grid::draw_frame(
             &mut self.fb,
             &self.fonts,
@@ -890,11 +967,9 @@ impl Ui {
             pages.len(),
             *page,
         );
-        let first = screen * grid::PER_SCREEN;
-        let last = (first + grid::PER_SCREEN).min(pages.len());
-        if let Some(id) = id {
-            self.thumbs.first(id, first..last);
-        }
+        let first = screen * l.per_screen();
+        let last = (first + l.per_screen()).min(pages.len());
+        self.thumbs.first(id, *rot, first..last);
         self.draw_cached_thumbs(true);
         self.refresh(self.fb.bounds(), Waveform::Gc16, true)
     }
@@ -903,24 +978,26 @@ impl Ui {
     /// 返回新画的格子
     fn draw_cached_thumbs(&mut self, all: bool) -> Vec<usize> {
         let View::Doc {
-            id: Some(id),
+            id,
             pages,
             nav: Some(Nav::Pages(screen)),
             thumbs,
+            rot,
             ..
         } = &mut self.view
         else {
             return Vec::new();
         };
-        let first = *screen * grid::PER_SCREEN;
-        let last = (first + grid::PER_SCREEN).min(pages.len());
+        let l = grid::layout(*rot);
+        let first = *screen * l.per_screen();
+        let last = (first + l.per_screen()).min(pages.len());
         let mut drawn = Vec::new();
         for (slot, thumb) in thumbs[first..last].iter_mut().enumerate() {
             let fresh = thumb.is_none();
             if fresh {
                 *thumb = self
                     .store
-                    .thumb(id, first + slot)
+                    .thumb(id, *rot, first + slot)
                     .and_then(|png| decode_png_gray(&png).ok());
             }
             if let Some(img) = thumb {
@@ -935,8 +1012,10 @@ impl Ui {
 
     /// 网格开着时每轮看一次缓存：后台生成好了就画上，只刷新那一格
     fn fill_grid(&mut self) -> io::Result<()> {
+        // 网格开着时屏幕已经转到文档的朝向
+        let l = grid::layout(self.fb.rotation());
         for slot in self.draw_cached_thumbs(false) {
-            self.refresh(grid::cell(slot), Waveform::Gc16, false)?;
+            self.refresh(l.cell(slot), Waveform::Gc16, false)?;
         }
         Ok(())
     }
@@ -955,6 +1034,7 @@ impl Ui {
             page,
             nav,
             flips,
+            rot,
             ..
         } = &mut self.view
         else {
@@ -963,10 +1043,8 @@ impl Ui {
         *nav = None;
         *page = target;
         *flips = 0;
-        if let Some(id) = id {
-            if let Err(e) = self.store.set_read(id, target) {
-                log!("记录阅读位置失败：{e}");
-            }
+        if let Err(e) = self.store.set_read(id, *rot, target) {
+            log!("记录阅读位置失败：{e}");
         }
         self.render_page(true)
     }
@@ -977,6 +1055,7 @@ impl Ui {
             pages,
             page,
             flips,
+            rot,
             ..
         } = &mut self.view
         else {
@@ -988,10 +1067,8 @@ impl Ui {
         }
         *page = target as usize;
         *flips += 1;
-        if let Some(id) = id {
-            if let Err(e) = self.store.set_read(id, *page) {
-                log!("记录阅读位置失败：{e}");
-            }
+        if let Err(e) = self.store.set_read(id, *rot, *page) {
+            log!("记录阅读位置失败：{e}");
         }
         let full = *flips % FULL_REFRESH_EVERY == 0;
         self.render_page(full)
@@ -999,24 +1076,31 @@ impl Ui {
 
     fn render_page(&mut self, full: bool) -> io::Result<()> {
         let View::Doc {
-            title, pages, page, ..
+            title,
+            pages,
+            page,
+            rot,
+            land,
+            ..
         } = &self.view
         else {
             unreachable!("只在文档视图调用")
         };
         let img = decode_png_gray(&pages[*page])
             .map_err(|e| io::Error::other(format!("第 {} 页：{e}", page + 1)))?;
+        self.fb.set_rotation(*rot);
         let bounds = self.fb.bounds();
         self.fb.fill(bounds, WHITE);
         let left = self.fb.width.saturating_sub(img.width) / 2;
         // 新排版的页面放得下 header 下面的区域，就画在那里；旧文档是整屏高，header 盖住它的上边距
-        let top = if img.height <= api::PAGE_H {
-            api::HEADER_H + (api::PAGE_H - img.height) / 2
+        let page_h = self.fb.height - api::HEADER_H;
+        let top = if img.height <= page_h {
+            api::HEADER_H + (page_h - img.height) / 2
         } else {
             self.fb.height.saturating_sub(img.height) / 2
         };
         self.fb.blit(left, top, img.width, img.height, &img.data);
-        header::draw(&mut self.fb, &self.fonts, title, *page, pages.len());
+        header::draw(&mut self.fb, &self.fonts, title, *page, pages.len(), *land);
         self.refresh(bounds, Waveform::Gc16, full)
     }
 
@@ -1025,8 +1109,9 @@ impl Ui {
         self.refresh(self.fb.bounds(), Waveform::Gc16, full)
     }
 
-    /// 把首页（面板关着）画进 framebuffer，不刷新屏幕
+    /// 把首页（面板关着）画进 framebuffer，不刷新屏幕。首页始终竖屏
     fn draw_home(&mut self) {
+        self.fb.set_rotation(Rotation::Portrait);
         let docs = self.store.list().unwrap_or_else(|e| {
             log!("读取文档列表失败：{e}");
             Vec::new()
@@ -1125,6 +1210,7 @@ impl Ui {
             page,
             minute,
             nav,
+            land,
             ..
         } = &mut self.view
         {
@@ -1137,8 +1223,9 @@ impl Ui {
                 return Ok(());
             }
             *minute = now;
-            header::draw(&mut self.fb, &self.fonts, title, *page, pages.len());
-            return self.refresh(header::HEADER, Waveform::Gl16, false);
+            header::draw(&mut self.fb, &self.fonts, title, *page, pages.len(), *land);
+            let region = header::rect(self.fb.width);
+            return self.refresh(region, Waveform::Gl16, false);
         }
         let View::Home {
             minute,
@@ -1189,7 +1276,10 @@ impl Ui {
             for ev in self.keys.read_events()? {
                 if ev.kind == EV_KEY && ev.value == 1 {
                     if let code @ (KEY_PAGEDOWN | KEY_PAGEUP) = ev.code {
-                        actions.push(page_action(code, self.settings.next_key));
+                        let rot = self.fb.rotation();
+                        let action = page_action(code, self.settings.next_key, rot);
+                        log!("按键 {code}（{rot:?}）→ {action:?}");
+                        actions.push(action);
                     }
                 }
             }
@@ -1197,8 +1287,11 @@ impl Ui {
         if ready[1] {
             for ev in self.touch.read_events()? {
                 if let Some(t) = self.tracker.feed(ev) {
+                    // 触摸屏给的是物理（竖屏）坐标，换成当前朝向的逻辑坐标
                     let (x, y) = self.touch_map.to_screen(t.x, t.y);
+                    let (x, y) = self.fb.to_logical(x, y);
                     let (ex, ey) = self.touch_map.to_screen(t.end_x, t.end_y);
+                    let (ex, ey) = self.fb.to_logical(ex, ey);
                     let action = touch_action((x, y), (ex, ey), t.held);
                     log!(
                         "触摸 屏幕 ({x}, {y}) → ({ex}, {ey}) 按住 {:?} → {action:?}",
@@ -1236,12 +1329,17 @@ fn touch_action(down: (u32, u32), up: (u32, u32), held: Duration) -> Option<Acti
 }
 
 /// 翻页键 → 动作。竖握、按键在右侧时上键发 KEY_PAGEUP、下键发 KEY_PAGEDOWN
-/// （2026-12-13 dmesg 实测，见 docs/device.md；内核会随握持方向调换两个码，kdisplay 只用这一个方向）
-fn page_action(code: u16, next_key: PageKey) -> Action {
+/// （2026-12-13 dmesg 实测，见 docs/device.md；内核会随握持方向调换两个码）。
+/// 竖屏时哪个是下一页按设定；横屏（顺时针转 90 度）时两个键到了下边，右边那个是下一页
+fn page_action(code: u16, next_key: PageKey, rot: Rotation) -> Action {
     let key = if code == KEY_PAGEUP {
         PageKey::Top
     } else {
         PageKey::Bottom
+    };
+    let next_key = match rot {
+        Rotation::Portrait => next_key,
+        Rotation::Clockwise => LAND_NEXT_KEY,
     };
     if key == next_key {
         Action::Next
@@ -1293,11 +1391,38 @@ mod tests {
     }
 
     #[test]
+    fn tar_splits_portrait_and_landscape_pages() {
+        let mut b = tar::Builder::new(Vec::new());
+        for (name, data) in [
+            ("p02.png", "2"),
+            ("land/p01.png", "L1"),
+            ("p01.png", "1"),
+            ("land/p02.png", "L2"),
+            ("._p03.png", "macOS 的附带文件"),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, name, data.as_bytes()).unwrap();
+        }
+        let (pages, land) = pages_from_tar(&b.into_inner().unwrap()).unwrap();
+        assert_eq!(pages, [b"1".to_vec(), b"2".to_vec()]);
+        assert_eq!(land, [b"L1".to_vec(), b"L2".to_vec()]);
+    }
+
+    #[test]
     fn page_keys_follow_setting() {
         // 上键发 KEY_PAGEUP，下键发 KEY_PAGEDOWN
-        assert_eq!(page_action(KEY_PAGEUP, PageKey::Top), Action::Next);
-        assert_eq!(page_action(KEY_PAGEDOWN, PageKey::Top), Action::Prev);
-        assert_eq!(page_action(KEY_PAGEUP, PageKey::Bottom), Action::Prev);
-        assert_eq!(page_action(KEY_PAGEDOWN, PageKey::Bottom), Action::Next);
+        let p = Rotation::Portrait;
+        assert_eq!(page_action(KEY_PAGEUP, PageKey::Top, p), Action::Next);
+        assert_eq!(page_action(KEY_PAGEDOWN, PageKey::Top, p), Action::Prev);
+        assert_eq!(page_action(KEY_PAGEUP, PageKey::Bottom, p), Action::Prev);
+        assert_eq!(page_action(KEY_PAGEDOWN, PageKey::Bottom, p), Action::Next);
+        // 横屏不看设定
+        let l = Rotation::Clockwise;
+        for setting in [PageKey::Top, PageKey::Bottom] {
+            assert_eq!(page_action(KEY_PAGEUP, setting, l), Action::Next);
+            assert_eq!(page_action(KEY_PAGEDOWN, setting, l), Action::Prev);
+        }
     }
 }

@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    /// 哪个实体翻页键是下一页
+    /// 哪个实体翻页键是下一页（竖屏时；横屏见 main.rs 的 page_action）
     pub next_key: PageKey,
+    /// 阅读时用横屏（阅读页 header 上的 ROTATE 切换；首页始终竖屏）
+    pub landscape: bool,
 }
 
 fn path(dir: &Path) -> PathBuf {
@@ -55,6 +57,7 @@ mod tests {
         assert_eq!(Settings::load(&dir).next_key, PageKey::Top);
         let s = Settings {
             next_key: PageKey::Bottom,
+            landscape: true,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

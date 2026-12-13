@@ -7,5 +7,5 @@ pub mod mxcfb;
 pub mod session;
 pub mod text;
 
-pub use fb::{Framebuffer, BLACK, WHITE};
+pub use fb::{Framebuffer, Rotation, BLACK, WHITE};
 pub use mxcfb::{Rect, UpdateMode, Waveform};

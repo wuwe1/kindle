@@ -106,6 +106,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     .key
                     .or_else(|| web::is_url(&a.src.source).then(|| a.src.source.clone())),
                 outline: doc.outline.clone(),
+                outline_land: doc
+                    .land
+                    .as_ref()
+                    .map(|l| l.outline.clone())
+                    .unwrap_or_default(),
             };
             let tar = doc.tar()?;
             let resp = client::call(
@@ -133,6 +138,13 @@ fn run(cli: Cli) -> Result<(), String> {
             let doc = render::render(&src.source, src.title, render::Layout::Document)?;
             doc.copy_to(&out)?;
             println!("已渲染 {} 页到 {}", doc.pages.len(), out.display());
+            if let Some(land) = &doc.land {
+                println!(
+                    "横屏 {} 页在 {}",
+                    land.files.len(),
+                    out.join(kindle_api::LAND_DIR).display()
+                );
+            }
             if !doc.outline.is_empty() {
                 println!("目录 {} 项：", doc.outline.len());
                 for h in &doc.outline {
@@ -244,8 +256,15 @@ fn status_text(s: &Status) -> String {
     let view = match &s.view {
         View::Home => "首页".to_owned(),
         View::Doc {
-            title, page, pages, ..
-        } => format!("{title}，第 {page}/{pages} 页"),
+            title,
+            page,
+            pages,
+            landscape,
+            ..
+        } => format!(
+            "{title}，第 {page}/{pages} 页{}",
+            if *landscape { "（横屏）" } else { "" }
+        ),
     };
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
     [
