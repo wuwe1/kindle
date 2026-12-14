@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一分支的新推送取消还在跑的旧任务
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 和本地开发用同一个 devShell，工具版本由 flake.lock 固定
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: Swatinem/rust-cache@v2
+      - name: 准备 devShell
+        run: nix develop -c true
+      - name: rustfmt
+        run: nix develop -c cargo fmt --all --check
+      - name: clippy
+        run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: nix develop -c cargo test --workspace
+      - name: shellcheck
+        run: nix develop -c shellcheck scripts/*.sh scripts/kindle/*.sh scripts/autostart/*.sh
+      # 设备上跑的程序：交叉编译到 armv7 musl，和 scripts/deploy.sh 用同一个 target
+      - name: 交叉编译设备端
+        run: nix develop -c cargo build --release --target armv7-unknown-linux-musleabihf -p kdisplay -p kinput -p fbshot -p hello -p evdump
+      - name: kaf（zig，glibc 2.20）
+        run: nix develop -c scripts/build-kaf.sh
+
+  # 用户用 nix profile add 装的就是这个包；Mac 是主要使用平台，两边都构建
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - run: nix build .#kindle --print-build-logs
+      - run: ./result/bin/kindle --help
